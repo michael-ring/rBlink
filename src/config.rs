@@ -132,6 +132,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shipped_sample_configuration_is_valid() {
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("rBlink.json.sample");
+        let config = Config::load(&sample).unwrap();
+        assert!(config.datasources.values().any(|source| source.enabled));
+    }
+
+    #[test]
     fn config_is_found_beside_the_executable_or_up_to_two_directories_above() {
         let root = tempfile::tempdir().unwrap();
         let bin = root.path().join("a").join("b").join("bin");
