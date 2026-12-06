@@ -1,0 +1,882 @@
+# AGENTS.md
+
+Guidance for people and AI agents working on **rBlink**.
+
+## Project goal
+
+rBlink is a desktop tool for reviewing astrophotography subframes, managing
+keep/discard decisions, and synchronizing image projects locally and remotely.
+Preserve the user-visible behavior and the status/config file compatibility
+described here unless a change is explicitly requested. Use **egui + eframe**
+for the desktop GUI on macOS, Linux, and Windows. The Cargo application is implemented under `src/`;
+`README.md` documents startup, external helpers, and current limitations.
+
+### Scope and reference precedence
+
+- This file and `rBlink.json.sample` define rBlink's requirements.
+- Do not add star-trail controls, `T`/`S` shortcuts, an embedded
+  solver, image (pixel) statistics calculation, or screen-stretch
+  implementation. The frame counts per filter and duration (the overview) are
+  not image statistics and are in scope, and so is the low-precision
+  altitude calculation for the target-availability graph (`sky.rs`). Delegate
+  preview generation and metadata completion to `createImageCache`.
+- Do not reproduce silent error handling, first-project-only persistence, or
+  success-after-failure behavior: report every failure and persist every
+  affected project.
+
+## Code map
+
+All code lives in `src/`. Put new code in the module that owns the responsibility.
+
+| Module | Responsibility |
+|---|---|
+| `main.rs` | Parses the command line (`parse_args` into `app::Options`) and starts eframe (1280x900 window). `#![forbid(unsafe_code)]`. |
+| `app.rs` | `App` state, egui layout (toolbar, preview canvas, info panel with frame statistics and target availability, table, filter row, status bar, dialogs: progress modal for open and sync, Remote Open's clone dialog and project tree with `project_row` and its statistics area `project_statistics`, delete confirmation `delete_dialog_ui` with `remaining_after_delete`; actions `PrepareDelete`/`Delete`), keyboard handling, filter handling (`set_filter`, `pinned`, `preset_filter`), background `Action`/`Event` plumbing (`ProgressDialog`), Remote Open session memory (`cloned`), texture cache, zoom geometry (`image_rect`, `preview_viewport`), canvas color (`canvas_fill`), headless GUI tests. |
+| `model.rs` | `FIELDS` (34 metadata fields), `COLUMNS` (14 table columns), `Decision`, `Orientation`, `Frame` (with `original`, the linked FITS file), `Filter`, `status_key`, `overview`/`overview_by`/`OverviewRow`, `integration_seconds`, `hours_minutes`, value display rules. |
+| `cache.rs` | Recursive JPEG/FITS discovery, single-target (`Target`: Alias + Object) loading, JPEG COM JSON metadata parsing and completeness check (`has_all_fields`), dataset loading from one or more directories with progress (`load_with_progress`), sorting, FITS preview completeness check (`incomplete_previews`), unprocessed-preview count for Remote Open (`unprocessed_previews`), FITS-original links for Delete (`link_originals`), bounded JPEG decoding with orientation. |
+| `status.rs` | Per-project `status-<user>.json` load/set/save, removal of `OBSOLETE_FIELDS` on save, other-reviewer aggregation, dirty tracking, external-change detection, decision count (`decision_count`). |
+| `config.rs` | `rBlink.json` lookup (`locate`) and loading, filename-component validation, OS username, atomic writes, `lastUsedLocalDir` update. |
+| `process.rs` | Helper executable lookup, `createImageCache --detect-alias-object` (`detect_alias_object`, `ProjectDir`), owned child process execution with output pumping, bounded output, cancellation, rclone progress parsing. |
+| `remote.rs` | rclone remote path joining, Remote Open's parallel clone (`clone_datasources`, `clone_args`, project listing with `lsjson`), `copy` argument construction, four-phase sync. |
+| `sky.rs` | Target-availability astronomy without egui: angle parsing (`parse_angle`), estimated site time zone (`estimated_utc_offset`), tonight's target/Sun/Moon altitudes (`tonight`, `Night`, `Place`), twilight classes (`Light`). |
+| `theme.rs` | Dark theme, colors (`ACCENT`, `MUTED`, `WARNING`, `STRIPE`, `CANVAS`, `DISCARDED_CANVAS`, `DONE_TEXT`) and the `dark_panel()` and `dark_dialog()` frames. |
+
+`build.rs` and `build-all.sh` support release builds (see Build and verification).
+
+## GUI framework and architecture
+
+- Use `eframe` for application startup, windowing, and rendering, and `egui`
+  for the interface. Use `egui_extras::TableBuilder` for the metadata table,
+  rendering only visible rows for large image sets.
+- `egui`, `eframe`, and `egui_extras` are approved dependencies. Select
+  compatible versions together and enable only the features needed.
+- Keep domain logic independent of egui: image processing, metadata, cache,
+  solving, and synchronization must remain testable without opening a window.
+- The UI update function must not perform blocking file/network I/O, image
+  decoding, pixel statistics, plate solving, or subprocess waits. (Counting
+  loaded frames for the overview is cheap and done per repaint.) Workers send typed
+  progress/results through bounded channels; the UI applies results without
+  blocking. Workers request a repaint when new results are available.
+- Retain decoded previews and texture handles across UI updates in bounded
+  caches (currently at most 3 textures and 128 MiB of RGBA data, evicting the
+  oldest). Split images larger than the GPU's maximum texture side into tiles.
+  Decoding is limited to 16384 x 16384 pixels and 256 MiB of allocation. Do
+  not decode images or recreate textures on every repaint. Release
+  evicted resources and distinguish display points from image pixels when
+  implementing 1:1 viewing on high-DPI screens.
+- Preserve table focus and keyboard navigation explicitly. Do not intercept
+  review shortcuts while a text editor, modal dialog, or another control owns
+  keyboard input. While the table owns focus, reserve vertical arrow keys for
+  review navigation so egui's directional focus navigation cannot move focus
+  away. Tab must still allow leaving the table.
+  - egui applies a focus-lock filter only one frame after a widget gains
+    focus, so when the table handles an arrow key, also cancel egui's
+    directional navigation (`move_focus(FocusDirection::None)`).
+  - Table rows use `Sense::CLICK` without `FOCUSABLE`, so row cells can never
+    take keyboard focus away from the table's focus widget.
+  - Any mouse click returns focus to the table, as does finishing a background
+    operation. Tab leaves the table until the next click. Review shortcuts are
+    paused while a modal dialog (reload/close prompt, folder dialog, Remote
+    Open's clone dialog and project tree, delete confirmation, open/sync
+    progress) or a running
+    operation owns input.
+  - Process every queued Up/Down/X press in order within a frame, so fast key
+    repeats are not merged.
+  - Whether review keys apply depends on rBlink's own table-focus state, not
+    on egui's focus memory. The table's focus widget is re-requested as needed.
+    Shift is ignored; Ctrl/Alt/Cmd combinations are not review keys.
+- Use egui layouts and widgets rather than Qt `.ui` files or a web frontend.
+- Use a cohesive dark desktop theme with blue accents, subtle panel borders,
+  grouped wrapping toolbar actions, a dark preview canvas, and readable compact
+  table rows. The image table and the info panel use `theme::dark_panel()`
+  (`BACKGROUND` fill, `BORDER` stroke) with `STRIPE` row stripes; the toolbar
+  uses `SURFACE`. Keep status text alongside color cues and retain keyboard
+  focus behavior when changing presentation.
+
+## Functional requirements
+
+### Image review
+
+- Read FITS images from the local filesystem and show cached JPEG previews in a table/grid workflow. Use the `createImageCache` tool to generate/update the previews cache.
+- Display the following 12 JPEG metadata columns in the image table, in the
+  order shown:
+
+  ```text
+  Object, FilterName, Duration, DetectedStars, HFR, FWHM, Eccentricity, ADUMean, MoonAngle, SolvedRA, SolvedDEC, SolvedRotation
+  ```
+  Read these values from the cached JPEG's JSON comment. Keep every column
+  present even when its value is missing or `null`; display an empty cell in
+  that case, not zero. Preserve legitimate zero values. Support horizontal
+  scrolling so all columns are accessible.
+- Append two reviewer-status columns after the metadata columns, in this order:
+  `own-status`, `other-reviewer-status`. Read `own-status` from the current
+  user's project status file and derive `other-reviewer-status` from the other
+  reviewers' project status files using the aggregation rules below. These
+  values are not JPEG metadata. The table therefore has 14 columns in total.
+- Support keep/discard state per image. Keep/discard
+  state is per user; only the current user's status file is written or synced upstream.
+- Preserve the main image-view interaction: clicking toggles fit-to-panel and
+  1:1; in 1:1 mode center the clicked image coordinate where possible, clamp
+  at image edges, and retain the mode and focal image coordinate when changing
+  the selected image. Keep keyboard focus on the image table rather than the
+  image view.
+
+### Application workflow
+
+- Startup: `rBlink [--create-image-cache <path>] [directory]` (the option
+  also accepts `--create-image-cache=<path>`). With a directory argument the
+  app opens it as if chosen through **Open...**. Without one it shows an empty
+  state. Unknown options or extra arguments print the usage and exit with
+  status 2.
+- Toolbar actions: **Open...** (folder dialog starting at `lastUsedLocalDir`),
+  **Remote Open...**, **Save decisions**, **Reload**, **Sync all**,
+  **Sync project**, **Delete** (see Confirmed deletion), **Cancel** (shown
+  while an operation runs), and **Diagnostics (n)**.
+- Every background operation (open, reload, save, remote open, sync, delete
+  check and delete, close) runs on
+  a single worker thread; only one runs at a time and the toolbar actions are
+  disabled while it runs. Except for Reload, each operation saves dirty
+  decisions first. Reload asks for confirmation when decisions are unsaved and
+  then replaces them with the files on disk.
+- Closing the window saves dirty decisions on the worker, then closes. A save
+  failure keeps the window open and reports the error. If an operation is
+  running, closing shows an "Operation in progress" prompt (Cancel operation /
+  Keep working) instead of closing.
+- Diagnostics are kept in a list limited to the latest 200 messages. New
+  messages never open the Diagnostics window automatically, because that would
+  take input away from the table. Instead, the first line of the newest
+  message is shown in the status bar, and the **Diagnostics (n)** button is
+  highlighted until the window is opened. The window is non-modal and does
+  not pause the review shortcuts.
+- After any load, keep the previously selected image if it still exists,
+  otherwise select the first one. **Sync project** acts on the selected
+  image's project directory; there is no separate project selector.
+- Image decoding runs on one dedicated worker with a single-slot request
+  channel. While a newly selected image decodes, keep drawing the previously
+  shown preview to avoid flicker, then swap in the new texture. Show
+  "Loading preview..." only when no preview has been shown yet (for example
+  right after a load) and "Cannot decode preview; see diagnostics" after a
+  decode failure of the selected image.
+- On shutdown, set cancellation, drop pending event channels, then join the
+  operation, image-decode and statistics workers so a full channel cannot
+  block exit.
+- **Open...** (and a startup directory), **Sync all**, **Sync project** and
+  selecting a project in **Remote Open...** show one modal progress dialog
+  (`ProgressDialog`) until the operation finishes: a title, the current step
+  with an "n of m" counter, one truncated line naming the file being
+  processed, a progress bar and a Cancel button. Steps without a known total
+  use an indeterminate bar. While the dialog is open, closing the window does
+  not show the "Operation in progress" prompt; use the dialog's Cancel.
+  - Opening ("Opening folder"): steps Scanning folder, Detecting telescope
+    and object, Checking previews, Generating previews, Loading previews.
+    Generation progress counts `createImageCache`'s `Working on <file>` lines
+    against the number of FITS files found during discovery; loading progress
+    counts previews read.
+  - Syncing ("Syncing all datasources" or "Syncing <datasource> / <project>"):
+    the step line reads "Step n of 4: <phase>", for Sync all followed by
+    "· <datasource> (k of m)". The file line is the first file rclone is
+    transferring, with its percentage, or "Checking <directory>" until rclone
+    reports. The bar covers the whole sync: each phase × target is one equal
+    share, filled by rclone's transferred bytes over its total bytes known so
+    far (`process::TransferStats`, parsed from `--use-json-log` stats). It
+    never restarts at zero between steps or datasources; skipped targets just
+    advance it.
+
+### Review layout and selection
+
+- Provide local Open, Remote Open, Sync, and Delete actions, a main image
+  panel, a filter selector, an overview, and the image table.
+- Window layout, top to bottom:
+  1. Toolbar.
+  2. The image canvas (left) beside a fixed-width (209 px, `INFO_PANEL_WIDTH`)
+     right-hand info panel. The canvas has no header row and no top or bottom
+     margin (12 px left and right); the image starts directly below the
+     toolbar and reaches the table. The info panel shows the FRAMES label,
+     "n visible / m total", an "Unsaved decisions" note when decisions are
+     dirty, the frame statistics (see the overview rule below), the "Target
+     availability" graph (see below), and the Up/Down and X key hints.
+  3. The image table, spanning the full window width.
+  4. The filter row, directly below the table.
+  5. A single-line status bar: busy spinner and activity text.
+- The table panel is not resizable and always shows exactly 5 body rows. With
+  fewer visible frames, empty placeholder rows keep the height stable,
+  including when nothing is loaded; with more, the table scrolls. Only the
+  selected row is highlighted; there is no row-hover highlight.
+- Keep the specified order of the 12 metadata columns followed by the two
+  reviewer-status columns.
+- Select whole rows. Maintain selection by a stable internal image identity,
+  not a visible row number or formatted table text. Use deterministic initial
+  ordering by Object, FilterName and ExposureStart.
+- Offer All (default), New, Discarded, Not discarded (kept plus new), and
+  Discarded by others filters. New means no current-user status entry. Other
+  reviewers' decisions do not change the current user's decision. Highlight
+  own discards red and other-reviewer-only discards a lighter red.
+  When the selected image is discarded by the current user, the preview
+  canvas behind it is red (`theme::DISCARDED_CANVAS`) instead of the dark canvas
+  color, and it switches in the same frame as the decision.
+- Filter preset: whenever a different target is loaded (Open, a FITS open,
+  Remote Open's pick, or a sync that loads another target), the filter is set
+  to New if any loaded frame has no own decision, otherwise to Not discarded
+  (`preset_filter`). Reloading or syncing the target that is already open
+  keeps the current filter. All remains the filter before anything is loaded.
+- A decision never changes the visible list. Frames decided since the last
+  filter change stay in the list (`pinned`) even when they no longer match
+  the filter (for example a frame kept under New), so the complete filtered
+  list stays visible while reviewing. Only selecting a filter (also clicking
+  the active one again) or a new load (open, reload, sync) recalculates the
+  list from the current decisions; `App::set_filter` is the only place that
+  changes the filter.
+- Up/Down act on the current image before moving to the previous/next visible
+  row, without wrapping. X changes the current image without advancing. Handle
+  an empty table or absent selection as a no-op. Up/Down move along the
+  visible list as shown, including pinned frames. If a filter change removes
+  the selection, choose the next available visible row, otherwise the previous
+  one; clear the preview when none remain.
+- The overview ("NOT DISCARDED" frame statistics in the info panel) groups
+  all loaded images by `FilterName` and numeric `Duration` (`600`, `600.0`
+  and `"600"` are one group) and counts those not discarded by the current
+  user, independent of the table filter. It is a Filter / Duration / Frames
+  table with a Total row and, below it, an Integration row: the sum of
+  duration × frames over all rows (rows without a duration add nothing),
+  shown as `hh:mm`, rounded to the nearest minute, hours not wrapped at 24.
+  The table is shown at 14 pt (`STATISTICS_FONT_SIZE`); filter names,
+  durations and counts are white and strong. Rows are sorted by filter, then numerically by duration (missing
+  durations last); whole seconds display without decimals (`600s`). Groups
+  whose frames are all discarded remain listed with 0. It scrolls when long.
+  It is computed from current decisions on every repaint, so it changes in
+  the same frame as an X/Up/Down decision.
+- "Target availability", below the statistics in the info panel, plots
+  tonight's altitude (0–90°) of the loaded target (accent blue) and of the
+  Moon (grey) over twilight shading (day; civil, nautical, astronomical
+  twilight at Sun altitudes -0.833°, -6°, -12°, -18°; night), with grid
+  lines at 30° and 60°, site-time labels every 6 hours, and a `WARNING`
+  marker for now. Below it: "Highest after sunset: n° at hh:mm" (or "Below
+  the horizon after sunset") and "Site time UTC±n (estimated from
+  longitude)".
+  - Inputs are the first frame with `ObjectRA`/`ObjectDEC` (else
+    `SolvedRA`/`SolvedDEC`), `SiteLat` and `SiteLong`; sexagesimal text or
+    decimal values. Without them the section says "No target or site
+    coordinates in the metadata". `ExposureStart` is not used.
+  - "Tonight" is the current date from the system clock: noon to noon in
+    site time, starting at the preceding noon (before noon, the night that
+    began yesterday). Site time is estimated as UTC + round(longitude / 15)
+    hours (limited to -12..+14); it can differ from the legal time zone and daylight saving time.
+  - Altitudes are sampled every 10 minutes with low-precision formulas
+    (Sun ~0.01°, Moon ~0.3° with topocentric parallax; target coordinates
+    used as given, no precession, no refraction, no horizon profile). The
+    night is computed once per target and night and cached; the UI repaints
+    once a minute to move the marker and roll over to the next night.
+- Previews whose `PierSide` is `East` (case-insensitive) are displayed
+  rotated by 180°; all others are shown as stored. The rotation is applied on
+  the image-decode worker, never in the UI update, and the JPEG files are not
+  modified. 1:1 focus coordinates refer to the displayed (rotated) image.
+- In 1:1 mode keep 50 logical points free on the left and right of the
+  preview (at most a quarter of the canvas width each), clipping the image
+  there, so the canvas color (red for discarded images) stays visible.
+  Clicks in those margins do not toggle the zoom.
+- Fit mode preserves aspect ratio and fits the entire JPEG. Here 1:1 means one
+  JPEG pixel per logical display point, not per physical display pixel or
+  original FITS pixel. On a 2x Retina display, each JPEG pixel therefore spans
+  2x2 physical display pixels.
+
+### Keyboard controls
+
+These controls require focus on the image table:
+
+| Key | Behavior |
+|---|---|
+| Up / Down | Mark the current row kept unless it is already discarded, then move to the previous/next visible row. On a read-only frame, only move. |
+| X | Toggle the current row between discarded and kept, without moving. Discarded rows are highlighted red and the preview canvas turns red. |
+
+Keep each key handler at the same level as its
+siblings so an early return cannot make another shortcut unreachable. Do not
+assign these shortcuts to toolbar actions or change them without an explicit
+request.
+
+### Cache, metadata, and derived values
+
+- Resolve the cache directory with the platform's standard per-user cache
+  location; do not hardcode a machine-specific path.
+- Cache layout is `<cache-root>/<datasource>/<object>/<stem>.jpg`, with project
+  status files next to the previews. Discover JPEGs recursively and compare
+  extensions case-insensitively without following symlinks.
+- Allow opening an existing preview root, datasource directory, or project
+  directly, without running a generator. This includes the supplied `test/`
+  tree. Opening a FITS directory instead invokes external `createImageCache`
+  with `--basedir <selected-directory> --targetdir <cache-root>`, using its
+  normal default `nina` stretch and its own `createImageCache.json`. Any jpg files that might exist in the selected directory are ignored; only the FITS files are used to generate new previews.
+- Discovery treats `.jpg`/`.jpeg` as previews and `.fits` as FITS originals.
+  If a selected directory contains any FITS file, it is treated as a FITS
+  directory. rBlink first runs `createImageCache --basedir <dir>
+  --detect-alias-object`, which prints `<alias>/<object>` (one line, `/` as
+  separator, the object already written as its directory name; each part is
+  validated as a filename component). The previews of these FITS files are
+  `<cache-root>/<alias>/<object>/<FITS stem>.jpg`; rBlink only looks at that
+  project directory and never searches the cache. It derives neither alias
+  nor object directory itself: if `createImageCache` is missing or detects
+  nothing, the open fails with that error. It runs the generator (`--basedir
+  <dir> --targetdir <cache-root>`) only if a FITS file has no
+  `<FITS stem>.jpg` there or the preview lacks a key of the 34 fields (`null`
+  values count as present, matching `createImageCache`'s own completeness
+  rule); if every preview is complete, no generation runs. After the check
+  (and any generation), load that project directory, not the selected
+  directory. Report when it does not exist.
+- Every load (open, reload, sync) is limited to one target: the first preview
+  with readable metadata, in path order, fixes its `Alias` and `Object`, and
+  only previews with the same `Alias` and `Object` (compared as stored, so a
+  missing `Alias` only matches a missing one) enter the grid. This keeps
+  decisions and status files project specific. All previews are still
+  inspected; the others are skipped and reported in one diagnostic
+  ("Showing only Object … (Alias …): n preview(s) … not loaded"), and the
+  status line names the loaded target. Unreadable previews are reported as
+  usual and never choose the target.
+- Opening a target replaces the dataset completely: grid rows, statuses,
+  selection, zoom focus and textures come only from the new target's
+  directories. Reload and **Sync all** reload the same set of directories.
+- A preview is supported only if its COM JSON object contains `Object`,
+  `FilterName`, and `ExposureStart`. Missing fields among the 34 known ones
+  are filled with `null`; unknown extra fields are kept.
+- After sorting by Object, FilterName, ExposureStart, ties break by path.
+- The OS cache root is `directories::ProjectDirs::from("", "", "rBlink")`'s
+  cache directory. **Sync all** only operates on datasource directories
+  below it, not on arbitrary opened directories.
+- `--create-image-cache <path>` selects the `createImageCache` executable
+  explicitly. It is used as given, without searching; if it does not exist,
+  report that at startup and whenever generation is needed (existing previews
+  stay browsable). Without the option, use the lookup below.
+- Resolve helper executables beside the application first, then on `PATH`.
+  For `createImageCache`, if the short name is absent from both locations,
+  repeat the search with `createImageCache-<rBlink-build-target>[.exe]`.
+  Use the exact compile target, including `.exe` on Windows; do not select
+  binaries for a different platform.
+  Do not add executable-path or telescope-alias keys to `rBlink.json` without
+  approval. `createImageCache` owns telescope aliases in its separate config;
+  the rBlink sample currently defines no alias configuration.
+- Run the generator as an owned background child with separately passed
+  arguments, concurrently drained output, cancellation, and checked exit
+  status. Its output is human-readable, not a JSON protocol: show operation
+  activity and diagnostics, using indeterminate progress when no reliable
+  total is available. Do not invent a four-worker protocol for this tool.
+- Reload completed JPEGs after generation. A nonzero generator exit may
+  coexist with usable previews (for example when catalogs are absent): report
+  the partial failure and make completed previews available, not a false
+  all-success result. Missing tools must not prevent existing-cache browsing (opening a
+  cache, datasource or project directory directly).
+- Read only the PascalCase metadata schema written by `createImageCache` in
+  JPEG COM JSON. The cache will be recreated; legacy EXIF tags and
+  lowercase metadata schemas are not supported. Do not implement legacy tag
+  readers, fallback mappings, or automatic migration.
+  Report unsupported previews with a request to recreate them using
+  `createImageCache`, while continuing to load supported previews.
+  Do not invent or guess metadata values. Do not reformat the exposure-start
+  string; preserve it as-is for legacy status-key calculation.
+- `Alias` (after `Telescope`) is the unique alias of the telescope that took
+  the frame, set by `createImageCache`. It is not a table column. Previews
+  without it load with `Alias` = `null`; never derive it from directory names
+  or `Telescope`.
+- Keep all 34 `createImageCache` fields in the image model even though only the
+  specified 12 metadata columns are displayed. Missing, null, blank, or
+  non-finite numeric values display empty; legitimate zero remains a value.
+  Do not substitute filenames or guessed values for missing metadata.
+- A corrupt JPEG or invalid metadata must produce a per-file diagnostic while
+  other images load. Missing identity fields prevent legacy-status association
+  for that image and must be reported, not silently mapped to a shared key.
+- Track the original FITS path separately from preview path and metadata
+  (`Frame::original`). It is set only by **Open...** of a FITS folder
+  (`cache::link_originals`): each preview `<FITS stem>.jpg` of the loaded
+  project is linked to the FITS file with exactly that stem found in the
+  opened folder (createImageCache keeps the FITS stem unchanged in the
+  preview name, and the file was found on disk, so the link is verified). A
+  stem shared by several FITS files leaves those previews unlinked and is
+  reported. Reload and syncs of the same target keep the links; any other
+  open (cache, datasource or project directory, Remote Open, `test/`) has
+  none. Cached or remote-only previews do not prove an original exists.
+
+### Synchronization, deletion, and configuration
+
+- Preserve the local directory import/sync flow, Remote Open (clone and
+  project tree) and the sync flow, and progress reporting. Deletion of
+  discarded frames is limited to local FITS originals (see Confirmed
+  deletion).
+- Continue to use `rclone` for remote operations; report a clear error if the
+  required executable or configuration is unavailable.
+- Runtime configuration covers data sources, rclone cache/image paths and the
+  last-used directory. Data sources have an enabled flag, `CachePath`,
+  `ImagesPath`. Treat `rBlink.json` as local/user state:
+  never commit machine-specific values, and update `rBlink.json.sample`
+  whenever adding a configuration key.
+- Support only the recreated `createImageCache` cache format. Preserve the
+  documented status-file compatibility rules; never write another user's
+  status file.
+- The new format of the status-<User>.json file is a JSON object like this:
+  {
+  "Abell 31 Oiii 2026-12-01 01:47:48": {
+  "status": "\u2714"
+  }
+  }
+  when reading old status files, treat any non-keep value as discard. Do not change this
+  format without an explicit request. the key is calculated from the image's object, filter, and exposure start time.
+  current format of the rBlink.json configuration file can be found in rBlink.json.sample. Do not change this format without an explicit request.
+
+### Configuration and status persistence
+
+- Read `rBlink.json` from the application executable's directory, or else the
+  directory above it, or else the one above that (first existing file wins;
+  `config::locate`). Do not resolve it relative to an arbitrary working
+  directory. Updates such as `lastUsedLocalDir` are written back to the file
+  that was found. On missing/invalid config, add a diagnostic at startup
+  (shown in the status bar, Diagnostics button highlighted) with the searched
+  paths or the path and an actionable error, keep local preview browsing available, and
+  disable operations requiring unavailable settings. Do not silently invent
+  remotes or overwrite an invalid file with defaults.
+- Preserve unknown configuration properties when updating
+  `lastUsedLocalDir`. Update it only after an accepted local selection; cancel
+  leaves it unchanged. Write configuration atomically.
+- Resolve the current OS username once; strip a Windows `DOMAIN\` prefix.
+  Validate it as a filename component and report failure rather than falling
+  back to a shared identity.
+- Form the legacy status key exactly as
+  `Object + " " + FilterName + " " + ExposureStart`, without reformatting the
+  stored exposure-start string. Namespace internal identities by project/path.
+  If two images in one project share a legacy key, retain both in the UI and
+  report that persistence is ambiguous; never silently overwrite one.
+- An absent entry is New. An existing `"status": "\u2714"` is Kept; any other
+  existing status value is Discarded, per the compatibility rule above. Write
+  kept as `"\u2714"` and discarded as `"\u2718"`. Do not write unreviewed
+  images as empty-status entries, which would reload as discarded.
+- Read every project's `status-*.json`. Aggregate other reviewers read-only:
+  any discard wins, otherwise any keep wins, otherwise no other decision.
+  Preserve unknown fields and unknown records during read-modify-write,
+  without exposing removed features. Exception: whenever an own status file
+  is saved, the obsolete fields `statusothers` and `startrails` written by
+  older versions (`status::OBSOLETE_FIELDS`) are removed from inside every
+  record, also from records of images that are not loaded. Only these
+  fields are removed: every record (entry) stays in the file, with its
+  `status` and any other fields. Every save (Save decisions and the save
+  before every other operation except Reload) rewrites an own file
+  that has unsaved decisions or still contains these fields, even without
+  unsaved decisions; files that are already clean and unchanged are not
+  rewritten. Unreadable or invalid own files are never rewritten, and other
+  reviewers' files are never touched.
+- Before saving, compare the file on disk with the bytes read at load time. If
+  it changed (or appeared) externally, refuse to save and ask the user to
+  reload. An unreadable or invalid own status file, a missing identity, or a
+  duplicate legacy key marks the affected frames read-only: X/Up/Down report
+  that decisions cannot be saved instead of changing them. Up/Down still move
+  the selection over read-only frames. The refusal goes to the status line
+  only, because the cause was already reported per file during loading.
+- Save only `status-<current-user>.json`, separately for each affected project,
+  atomically. Preserve unrelated entries, including records for images not
+  currently loaded. No operation removes entries, including Delete (see
+  Confirmed deletion). Never serialize other reviewers' aggregate decisions as
+  the current user's decisions.
+- Save dirty decisions before switching projects, syncing, deleting, and
+  closing. A save error keeps decisions dirty and is shown to the user; do not
+  silently switch or close and lose work. Invalid status JSON is reported and
+  must not be overwritten as if it were an empty file.
+
+
+### Remote Open
+
+**Remote Open...** clones the remote previews and lets the user pick a
+project (`Action::RemoteOpen`, one background operation):
+
+1. **Clone.** After saving dirty decisions, every enabled datasource that
+   has not been cloned successfully in this session is cloned, all at the
+   same time (one owned rclone process each, in a scoped thread). Per
+   datasource: `rclone lsjson <CachePath> --dirs-only` lists the remote
+   project directories (each validated as a filename component), then
+   `rclone copy <CachePath> <cache-root>/<datasource> --transfers 4
+   --use-json-log --stats 1s --stats-log-level NOTICE --ignore-existing`
+   with includes `*.jpg`/`*.jpeg` (case-insensitive) and `--exclude *`
+   copies the missing JPEG previews. Never JSON, FITS or any other file;
+   nothing local is overwritten or deleted (not `rclone sync`).
+2. **Clone dialog** (modal): one row per enabled datasource, in
+   configuration order, with its name and a progress bar: "Listing
+   projects" (animated), then rclone's transferred/total bytes
+   (`TransferStats`), or full with "Already cloned in this session".
+   Cancel stops every running rclone. The dialog closes when all are done.
+3. **Session memory.** Successfully cloned datasources are remembered with
+   their remote project names (`App::cloned`) and never cloned again in this
+   session. Failed or cancelled clones are not remembered and are retried
+   by the next Remote Open. There is no forced re-clone.
+4. **Count.** For each remote project of each successfully cloned (or
+   remembered) datasource, on the worker: unprocessed previews = JPEG
+   previews in `<cache-root>/<datasource>/<project>` minus the number of
+   entries in the current user's `status-<user>.json` there (missing file:
+   0 entries), at least 0 (`cache::unprocessed_previews`). This is the
+   requested estimate; entries of previews that are no longer present
+   lower it. An unreadable status file shows "?" with the error as hover
+   text.
+5. **Project tree** (modal "Remote projects"): one collapsible node per
+   enabled datasource (open by default, its name in white), with one row per remote project
+   (local-only projects are not listed): name on the left, unprocessed count
+   on the right. Rows with unprocessed previews are bold and white
+   (egui's default fonts have no bold face, so the text is drawn twice with
+   a sub-pixel offset, `project_row`); others use the dimmer
+   `theme::DONE_TEXT`. The tree uses a dark dialog (`theme::dark_dialog()`:
+   `BACKGROUND` fill, `BORDER` stroke, darkened backdrop) and dark hover
+   fills, so the white rows stand out. A datasource whose
+   clone failed shows "Clone failed: <error>" instead of projects, and the
+   failure is also added to Diagnostics; the tree opens anyway. A click
+   selects a row; double-clicking anywhere on a row, or selecting it and
+   pressing **OK**, picks it; **Cancel** closes the tree.
+   Keyboard: Up/Down move the selection along the visible project rows
+   (collapsed datasources and failed ones have none; no wrapping; without a
+   selection the first row is chosen; every queued press counts) and scroll
+   it into view; Enter picks the selected project like OK; Escape closes the
+   tree like Cancel. These keys are consumed by the tree, and egui's
+   directional focus navigation is cancelled so focus cannot jump to the
+   buttons. The tree keeps a fixed height (`REMOTE_TREE_HEIGHT`).
+6. **Project statistics.** Below the tree, a fixed-height area shows the
+   statistics of the selected project (click only, not hover), as in the
+   main info panel: a "<datasource> / <project>" heading, "n new (without
+   your decision)", and the Filter / Duration / Frames table with Total and
+   Integration (`statistics_grid`, shared with the info panel). It has room
+   for the header, 8 filter rows (`PROJECT_STATISTICS_ROWS`), Total and
+   Integration; longer tables scroll inside it. The area never changes height.
+   - The numbers come from loading the project like Open does (single-target
+     rule, status rules), on a dedicated statistics thread with a single-slot
+     request channel, never on the UI thread and never on the operation
+     worker; the main window's target is not touched. Until the result
+     arrives the area shows "Loading statistics...". Before a selection it
+     shows "Select a project to see its statistics".
+   - Results are cached while the tree is open and cleared when it closes.
+     Once a project's statistics are known, its tree row shows the exact
+     number of undecided frames instead of the estimate.
+   - Load problems (for example an unreadable status file) are shown in
+     the area in `WARNING` color, not added to Diagnostics; a failed load
+     shows "Cannot read this project" with the error.
+7. **Pick.** Close the tree and run `Action::SyncProject` on
+   `<cache-root>/<datasource>/<project>`, whether or not it already exists
+   locally (see Sync project): save, the four sync phases in the progress
+   dialog, then load the project as the new target.
+
+Review shortcuts are paused while either dialog is open, and closing the
+window while cloning does not show the "Operation in progress" prompt (use
+the dialog's Cancel). `ImagesPath` stays a required `rBlink.json` key but is
+currently unused; it is reserved for deleting rejected remote originals.
+
+### Transfer semantics
+
+- Only enabled datasources participate.
+- Sync supports all enabled datasources or one selected project. Persist dirty
+  status first, then run these phases in order: upload preview files that are
+  missing remotely or differ in size, excluding JSON; upload only the current user's status JSON with updates
+  allowed; download missing previews; download JSON with updates allowed.
+  Use four rclone transfers and report overall activity plus up to four active
+  files. Never transfer FITS originals as part of cache sync.
+- Phases and rclone include filters (all use `rclone copy --transfers 4
+  --use-json-log --stats 1s --stats-log-level NOTICE`):
+
+  | Phase | Direction | Filters |
+  |---|---|---|
+  | 1. Upload previews | local to remote | `--size-only`, include `*.jpg`/`*.jpeg` (case-insensitive), exclude all else |
+  | 2. Upload own decisions | local to remote | `--ignore-times`, include only `status-<user>.json` (glob characters escaped), exclude all else |
+  | 3. Download previews | remote to local | `--ignore-existing`, same includes as phase 1 |
+  | 4. Download decisions | remote to local | `--ignore-times`, include `*.json`, exclude all else |
+
+  Phases 1 and 2 are skipped for targets with no local directory. Phase 2 is
+  skipped for targets with no own status file. Each phase runs for every target
+  before the next phase starts, and the first failure stops the operation.
+  **Sync all** targets `<cache-root>/<datasource>` against each enabled
+  `CachePath`. **Sync project** targets one project directory (see below).
+  After a successful sync the open target's directories are reloaded. If no
+  target was open, Sync all keeps the empty state ("Sync complete. Open a
+  folder to review.") instead of loading anything from the cache.
+- Preview uploads compare sizes only (`--size-only`): a local preview is
+  uploaded when it is missing remotely or its size differs, replacing the
+  remote file (for example after `createImageCache` completed its metadata);
+  previews of equal size are left alone, even if their content differs.
+  Preview downloads never overwrite (`--ignore-existing`), so a local preview
+  is never replaced by a remote one. Status/JSON transfers may update
+  existing files. Never upload other users'
+  status files. Omit phase two when the current user's file does not exist.
+- A status file must not be overwritten by a download while it has unsaved or
+  unuploaded changes. On a failed upload, stop before a conflicting download.
+  Reload statuses only after successful relevant transfers, preserving the
+  active selection where possible.
+- Remote paths are formed from the configured root plus validated project and
+  relative file components; never apply local `Path` semantics or indiscriminate
+  slash replacement to `remote:path`.
+
+### Sync project
+
+**Sync project** (toolbar) and selecting a project in **Remote Open...** run
+the same `Action::SyncProject` on the worker:
+
+1. **Choose the project.** It is the directory of the selected image; there
+   is no project selector. `project_in_cache` accepts it only if it is exactly
+   `<cache-root>/<datasource>/<project>` (lexical comparison, no file I/O in
+   the UI) and both names are valid filename components; datasource and
+   project are the two directory names. Remote Open uses
+   `<cache-root>/<datasource>/<project>` of the project picked in its tree. The
+   button is enabled only when no operation runs, `rBlink.json` is valid and
+   the selected image's directory passes the check; otherwise it is disabled
+   and its hover text gives the reason (for example for an opened `test/`
+   project). The worker repeats the check before any transfer.
+2. **Prepare.** Save dirty decisions first; a save failure stops the sync.
+   The datasource must exist in `rBlink.json` and be enabled. The remote is
+   `remote::join(CachePath, <project>)` (for example `cache:cache/speedy/` +
+   `Abell 85`). `rclone` is found beside the application, then on `PATH`.
+3. **Transfer.** Run the four phases above for this single target: phases 1
+   and 2 only if the local directory exists, phase 2 only if
+   `status-<user>.json` exists in it, phase 3 creates the local directory.
+   The progress dialog shows the step, current file and byte progress; the
+   status line shows rclone's JSON stats (bytes, speed, up to four active
+   files). Cancel terminates the owned rclone process. A
+   failing phase stops the sync and reports the phase, directory and exit
+   status, never rclone's raw output (it may contain credentials).
+4. **Reload.** Load the project directory again (single-target rule),
+   keeping the selected image if it still exists.
+
+Known limitations of the current implementation (not requirements; change
+them only on request):
+
+- The datasource is the cache directory name, which `createImageCache`
+  sets to the telescope alias. Sync project therefore needs every alias to
+  be a datasource key in `rBlink.json`; otherwise it reports "selected
+  project has no enabled datasource".
+- Phase 4 downloads all `*.json` with `--ignore-times`, including the
+  current user's own status file. This is consistent only because phase 2
+  uploaded the same file just before; a concurrent remote change to it is
+  overwritten without notice.
+- There is no command-line option for the `rclone` executable (unlike
+  `--create-image-cache`).
+
+### Confirmed deletion
+
+**Delete** permanently deletes the local FITS originals of the frames the
+current user discarded, only for a target opened from its FITS folder with
+**Open...** (the only case with verified links, see `Frame::original`):
+
+1. **Enable.** The button is enabled when no operation runs and at least one
+   frame discarded by the current user has a linked original. Otherwise it
+   is disabled and its hover text says why (the target must be opened from
+   its FITS folder with Open..., or no frame discarded by you has a FITS
+   original).
+2. **Check** (`Action::PrepareDelete`, on the worker after saving dirty
+   decisions): every candidate must still be a regular file at its path
+   (`symlink_metadata`; symbolic links and directories are refused and
+   listed as skipped). Other reviewers' decisions do not matter: frames they
+   kept are deleted too, with a warning.
+3. **Confirm.** A dark modal shows the folder(s), the number of files and
+   their total size, a warning that deletion is permanent, how many were
+   kept by another reviewer (highlighted in the list), the skipped files,
+   and the exact path of every file. Below it, "REMAINING AFTER DELETION"
+   shows the FITS originals that will stay, in the statistics page's table
+   (Filter / Duration / Frames, Total, Integration; `statistics_grid`):
+   linked frames whose original is not in the deletion, whatever their
+   decision (skipped files count as staying); groups that lose all files show
+   0 (`remaining_after_delete`, `model::overview_by`). Buttons: **Delete n
+   files** and **Cancel**. Review shortcuts are paused while it is open.
+4. **Delete** (`Action::Delete`): only files whose frame is still discarded
+   and linked are deleted with `std::fs::remove_file`, each checked again
+   right before. Failures are reported per file and do not stop the others.
+5. **Afterwards.** Only the FITS original is deleted: no other file with
+   the same stem, no `ImageMetaData*.json` entry, no preview, no status
+   record, nothing remote. The frame stays in the grid as discarded and its
+   link is cleared, so it cannot be deleted twice.
+
+- Do not infer original paths from preview names alone or from remote
+  basenames; only the verified links above may be used.
+- Remote originals below `ImagesPath` are not deleted yet; that is planned
+  as a later step.
+
+### rclone CLI adapter
+
+- Use a small Rust adapter around the external `rclone` executable for remote
+  browsing, transfers, and deletion. Do not embed `librclone` or introduce
+  `rclone-sdk` or an RC HTTP server.
+- Keep command construction and output parsing separate from process execution
+  and from the UI. Expose typed operations and progress/results to callers.
+- Invoke commands with `std::process::Command` and separate arguments, never
+  through a shell or interpolated command string. Keep rclone remote
+  specifications such as `remote:path` distinct from local filesystem paths.
+- Use machine-readable output: `lsjson` for listings and `--use-json-log`
+  with periodic `--stats` for transfer progress. Do not parse human-formatted
+  terminal progress. Drain stdout and stderr concurrently to avoid pipe
+  deadlocks, and bound retained diagnostic output.
+- Execute and monitor processes on workers, never in the egui update function.
+  Cancellation must terminate and reap the child owned by that operation;
+  never terminate unrelated rclone processes.
+- Report executable/configuration problems, malformed output, and failed exit
+  statuses explicitly. Include useful diagnostics without exposing credentials.
+  Distinguish cancellation from failure and mark success only after checking
+  the process exit status.
+- Reuse the user's rclone configuration; do not copy credentials into rBlink's
+  configuration or logs. Local preview browsing must work without rclone.
+- Prefer non-destructive copy operations for transfers. Use deletion or
+  deletion-capable sync only for the explicitly requested operation and scope;
+  never let a general sync remove unrelated images or other users' status files.
+- Test argument construction, JSON parsing, progress, failure, and cancellation
+  without requiring cloud credentials. Use controlled process fixtures and
+  optional real-rclone integration tests against temporary local directories.
+
+## Rust implementation practices
+
+These practices follow the companion Rust project's conventions, adapted to
+rBlink. Keep responsibilities in small, domain-focused modules (for example
+image/cache, metadata, external-tool adapters, review state, sync, and UI
+integration); keep pure decision/conversion logic separate from file, network,
+and GUI I/O. Put new code in the module that owns the responsibility.
+
+### Design and portability
+
+- Keep functions small and single-purpose. Prefer enums and explicit types to
+  booleans or strings that callers must interpret.
+- Pass paths as `&Path`, not `&str` or `&PathBuf`; do not assume file names are
+  UTF-8.
+- Build paths with `std::path` and `Path::join`/`with_file_name`, never by
+  concatenating separators. Handle case-insensitive file extensions explicitly.
+- Keep the implementation portable across macOS, Linux, and Windows. Avoid
+  platform-specific APIs unless behind `cfg` gates, and use test paths valid on
+  Windows.
+- Do not use `unsafe`.
+
+### Errors and file safety
+
+- Use `anyhow::Result` with `.context(...)` at application boundaries; include
+  what operation failed and the affected path or image.
+- Do not use `unwrap()` or `expect()` in production code and do not panic on
+  malformed user files. Surface actionable errors instead of silently
+  defaulting or swallowing failures.
+- A file-level failure should be reported and counted while other files
+  continue processing, unless continuing would risk corrupting data or violate
+  an operation's all-or-nothing contract.
+- Write generated files atomically: use a temporary file in the destination
+  directory and rename only after the complete output has been validated.
+  Preserve existing previews unless the user explicitly requests regeneration.
+- Never follow symbolic links during recursive directory walks.
+- Treat user data as read-only in tests; tests that need to write must use
+  isolated temporary directories.
+
+### Dependencies and licenses
+
+- Add a dependency only when it removes real work. Check maintenance, license,
+  feature requirements, and support for the intended target platforms first;
+  ask before adding a new dependency.
+- Supporting crates approved for this implementation: `anyhow`, `serde`,
+  `serde_json`, `image` (JPEG), `directories`, `rfd`, `whoami`, `walkdir`, and
+  `tempfile`. Together with the egui stack these are listed in `Cargo.toml`.
+- Enable only the features actually used and prefer portable implementations.
+  Keep `Cargo.lock` checked in for the application.
+- Keep distributed dependencies compatible with the project's license.
+  Review transitive licenses after dependency changes and update the
+  repository's license notices when needed.
+- Do not copy a domain-specific approved-crate list from another project
+  without checking that each crate fits rBlink.
+
+### Style and tests
+
+- Use `rustfmt` formatting and keep `cargo fmt --check` clean.
+- Keep `cargo clippy --all-targets` clean; do not silence lints without a
+  documented, narrowly scoped reason.
+- Prefer iterators and `?` over needless index loops and nested `Result`
+  matches. Avoid needless cloning and large intermediate image buffers.
+- Put focused unit tests beside their implementation in
+  `#[cfg(test)] mod tests`. Assert expected values and observable effects, not
+  only that a function returned successfully.
+- Use a unique `TempDir` under `std::env::temp_dir()` for test files, with
+  cleanup guaranteed on success and failure. Never modify real image data.
+- For behavior changes, add regression tests for the changed behavior and
+  preserve tests for the current cache schema and status/config compatibility.
+
+### Supplied test data
+
+`test/` contains real, read-only JPEG preview fixtures with embedded JSON
+metadata in JPEG comment (COM) segments:
+
+| Directory | Images | Preview dimensions |
+|---|---|---|
+| `test/cdk14/NGC 2467/` | 5 | 2916 x 2187 |
+| `test/speedy/Abell 85/` | 3 | 3112 x 2084 |
+| `test/vst/Collinder 69/` | 5 | 2394 x 1597 and 3032 x 2020 |
+
+- Resolve fixtures relative to the crate, not the current working directory:
+  `Path::new(env!("CARGO_MANIFEST_DIR")).join("test")`.
+- Tests that create an `App` pass `--create-image-cache`'s equivalent,
+  `TEST_CREATE_IMAGE_CACHE` =
+  `/Users/ring/devel/createImageCache/target/debug/createImageCache` (via
+  `test_options`). Tests must still pass when that binary is absent, which is
+  reported as an unavailable generator. When launching rBlink manually for
+  testing, pass the same path with `--create-image-cache`.
+- Use these fixtures for recursive project discovery, JPEG decoding, metadata
+  parsing, table population, and image-selection regression tests. Cover paths
+  with spaces and non-ASCII characters, different image sizes, and legitimate
+  zero-valued metadata.
+- Support the supplied comment metadata with PascalCase keys (for example
+  `FilterName`, `ExposureStart`, `Duration`, and `CameraTemp`). Load it into
+  the shared image model without changing the source files. Test that
+  legacy-only previews are reported as unsupported, not interpreted through
+  fallback tags.
+- Assert concrete fixture values and image dimensions. Use synthetic fixtures
+  for malformed or missing metadata rather than damaging the supplied files.
+- Never create cache entries, status files, or rewritten JPEGs under `test/`.
+  Direct output to an isolated temporary directory; copy fixtures there before
+  testing metadata updates, status persistence, deletion, or synchronization.
+- Use the supplied projects for manual GUI checks of preview display,
+  fit/1:1 behavior, selection changes, table navigation, and keyboard focus.
+  Keep review decisions and other writes in a temporary working copy.
+- The supplied data currently has no FITS originals or standalone metadata
+  JSON files. It cannot validate FITS reading, linear-image stretching,
+  pixel-derived measurements, or plate solving; those need separate synthetic
+  or explicitly supplied FITS fixtures in `createImageCache`'s own tests.
+  rBlink tests its generator invocation and result handling, not a second
+  implementation of those algorithms. Preview browsing must not require FITS
+  originals, solver catalogs, or network access.
+
+### Implementation acceptance cases
+
+- Each supplied project opens with its own previews (5, 3 and 5) and
+  displays the specified 12 metadata columns in order, without rclone or
+  `createImageCache` installed. Opening the supplied root inspects all 13
+  previews but loads only the first object (NGC 2467, 5 frames).
+- Own/other status, New versus Discarded, X toggling, and Up/Down behavior
+  round-trip through the documented JSON format. Multi-project saves remain
+  separate; unrelated records and other users' files remain unchanged.
+- Filters, overview counts, empty selections and
+  fit/logical-point-1:1 transitions behave correctly for different preview
+  dimensions, including when a selected row disappears.
+- Helper-process tests cover missing executable, paths with spaces, malformed
+  output, nonzero exit with partial output, cancellation, and shutdown. Old
+  results from a cancelled project load cannot update the newly opened project.
+- Transfer tests assert the direction and include/exclude rules of every phase,
+  current-user-only upload, and protection against overwriting dirty decisions.
+- Delete is only possible after Open... of a FITS folder, deletes only the
+  confirmed regular FITS files of the user's discards (never symbolic links,
+  previews, status records or remote files), and keeps the frames as
+  discarded.
+- Opening a second target leaves only its frames and statuses; FITS opens load
+  only the cache projects holding previews of the opened FITS files.
+- Remote Open clones each enabled datasource at most once per session (JPEG
+  only, never overwriting or deleting), opens its tree even when a
+  datasource fails, lists only remote projects with their unprocessed
+  counts, and picks a project by double-click or OK through Sync project. A
+  newly loaded target starts with the New or Not discarded preset.
+- East-pier-side previews decode rotated by 180°. Diagnostics never open their
+  window by themselves or block Up/Down, and Up/Down navigate over read-only
+  frames without changing decisions. The overview and the red canvas follow a
+  decision in the same frame.
+
+## Build and verification
+
+Use the Rust toolchain managed by `rustup`, with `rustfmt` and `clippy`
+installed. Once the Cargo project is in place, the
+baseline checks are:
+
+```sh
+cargo fmt --check
+cargo test
+cargo clippy --all-targets
+cargo build --release
+./build-all.sh                 # macOS arm64/x86_64, Linux x86_64, Windows x86_64
+```
+
+Run the smallest relevant test set while iterating, then the baseline checks
+before completing a change. `build-all.sh` uses rustup targets and cargo-zigbuild
+for Linux/Windows and native Cargo for macOS; see README.md for prerequisites.
+It preserves existing `dist/` files and never copies private configuration.
+Manually verify image
+viewing, keyboard focus, table navigation, and responsive background progress
+after GUI behavior changes.

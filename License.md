@@ -1,0 +1,50 @@
+# License
+
+rBlink's own source code is licensed under the Zero-Clause BSD license (0BSD).
+
+Copyright (c) 2026 rBlink contributors
+
+Permission to use, copy, modify, and/or distribute this software for any purpose
+with or without fee is hereby granted.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+
+## Third-party software
+
+Dependencies retain their own licenses. The 0BSD license above does not
+relicense third-party libraries, fonts, or external tools.
+
+| Direct dependency | License alternatives |
+|---|---|
+| anyhow | MIT OR Apache-2.0 |
+| directories | MIT OR Apache-2.0 |
+| eframe | MIT OR Apache-2.0 |
+| egui_extras | MIT OR Apache-2.0 |
+| image | MIT OR Apache-2.0 |
+| rfd | MIT |
+| serde / serde_json | MIT OR Apache-2.0 |
+| tempfile | MIT OR Apache-2.0 |
+| walkdir | Unlicense OR MIT |
+| whoami | Apache-2.0 OR BSL-1.0 OR MIT |
+
+`Cargo.lock` records the resolved versions. The native macOS dependency
+metadata was reviewed using `cargo metadata`. Its transitive dependencies
+include permissive MIT, Apache-2.0, BSD, ISC, Zlib, CC0, Unlicense, and Unicode
+licenses, as well as `option-ext` under MPL-2.0 (used unmodified).
+egui's bundled fonts additionally include OFL-1.1 and Ubuntu-font-1.0 terms.
+
+This summary is not a substitute for dependency license texts and attribution
+notices. Before distributing binaries, collect the applicable license texts,
+copyright notices, and font notices for the actual target and dependency
+versions and ship them with the application. Review every target separately
+and recheck after changing `Cargo.lock`.
+
+The external `rclone` and `createImageCache` executables are not bundled by
+this project. If bundled later, include their licenses and required notices
+separately.

@@ -1,0 +1,30 @@
+{
+  "datasources": {
+    "cdk14": {
+      "enabled": true,
+      "CachePath": "cache:cache/cdk14/",
+      "ImagesPath": "cdk14prod:cdk14prod/cdk14prod"
+    },
+    "vst": {
+      "enabled": true,
+      "CachePath": "cache:cache/vst/",
+      "ImagesPath": "upload:upload/vst/"
+    },
+    "slt": {
+      "enabled": true,
+      "CachePath": "cache:cache/slt/",
+      "ImagesPath": "upload:upload/slt/"
+    },
+    "speedy": {
+      "enabled": true,
+      "CachePath": "cache:cache/speedy/",
+      "ImagesPath": "upload:upload/speedy/"
+    },
+    "sharpy": {
+      "enabled": true,
+      "CachePath": "cache:cache/sharpy/",
+      "ImagesPath": "cdk14prod:cdk14prod/sqa55prod/"
+    }
+  },
+  "lastUsedLocalDir": "/Volumes/Astro/All-Access DeepSkyPass/All-Access DeepSkyPass/AP175/Lights/AP175 Q2 2026/IC 5070"
+}

@@ -1,0 +1,38 @@
+# Build output (cargo and build-all.sh)
+/target/
+/dist/
+**/*.rs.bk
+*.pdb
+
+# Local user state: machine-specific configuration (see rBlink.json.sample)
+/rBlink.json
+# Helper configuration and binaries copied next to the app for local runs
+/createImageCache.json
+/createImageCache
+/createImageCache-*
+/rclone
+/rclone.exe
+
+# Review decisions written while trying the app on the supplied fixtures.
+# test/ must stay read-only reference data (see AGENTS.md).
+/test/**/status-*.json
+
+# Temporary and backup files
+*.tmp
+*.swp
+*~
+*.orig
+*.log
+
+# OS files
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+
+# Editors and IDEs
+.idea/
+*.iml
+.vscode/
+.fleet/
+*.code-workspace

@@ -1,0 +1,4584 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
+
+use anyhow::{Context, Result};
+use eframe::egui::{self, Color32, Key, Pos2, Rect, Sense, TextureHandle, Vec2};
+use egui_extras::{Column, TableBuilder};
+
+use crate::cache::{self, Dataset};
+use crate::config::{self, Config};
+use crate::model::{self, Decision, Filter};
+use crate::theme;
+use crate::{process, remote, sky, status};
+
+/// The table always shows exactly this many rows, filled or empty; more scroll.
+const MIN_TABLE_ROWS: usize = 5;
+const TABLE_ROW_HEIGHT: f32 = 27.0;
+/// Width of the right-hand info panel with the frame statistics.
+const INFO_PANEL_WIDTH: f32 = 209.0;
+/// Font size of the frame statistics (the small text style is 11).
+const STATISTICS_FONT_SIZE: f32 = 14.0;
+/// Height of the target-availability plot, and of the whole section with its
+/// heading and caption, which the statistics leave free.
+const AVAILABILITY_PLOT_HEIGHT: f32 = 120.0;
+const AVAILABILITY_SECTION_HEIGHT: f32 = 190.0;
+/// Height of Remote Open's project tree; it does not change with the selection.
+const REMOTE_TREE_HEIGHT: f32 = 300.0;
+/// Filter rows the tree's statistics area shows without scrolling.
+const PROJECT_STATISTICS_ROWS: usize = 8;
+
+#[derive(Clone)]
+enum Action {
+    Open(PathBuf),
+    Reload,
+    Save,
+    /// Remote Open: clone the given datasources, then count unprocessed previews.
+    RemoteOpen(Vec<remote::CloneTarget>),
+    Sync,
+    SyncProject(remote::Project, PathBuf),
+    /// Check the FITS originals of the own discards before confirming.
+    PrepareDelete(Vec<DeleteFile>),
+    /// Permanently delete the confirmed FITS originals.
+    Delete(Vec<DeleteFile>),
+    Close,
+}
+
+/// A FITS original to delete, with the preview it belongs to.
+#[derive(Clone, Debug, PartialEq)]
+struct DeleteFile {
+    preview: PathBuf,
+    original: PathBuf,
+    /// Bytes on disk, filled in when the plan is checked.
+    size: u64,
+    /// Another reviewer kept this frame.
+    kept_by_others: bool,
+}
+
+/// What the delete confirmation shows: the files that can be deleted and the
+/// ones that cannot (missing, not a regular file).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct DeletePlan {
+    files: Vec<DeleteFile>,
+    problems: Vec<String>,
+}
+
+enum Outcome {
+    /// The directories that make up the open target, and their previews.
+    Loaded(Vec<PathBuf>, Dataset),
+    Saved,
+    /// Sync all finished while no target was open; the empty state is kept.
+    Synced,
+    /// Remote Open finished: newly cloned datasources with their remote projects,
+    /// and the tree to choose from.
+    Remote {
+        cloned: Vec<(String, Vec<String>)>,
+        tree: Vec<TreeSource>,
+    },
+    DeletePlan(DeletePlan),
+    /// Previews whose originals were deleted, and the files that failed.
+    Deleted {
+        deleted: Vec<PathBuf>,
+        failures: Vec<String>,
+    },
+    Close,
+}
+
+/// What the modal progress dialog of an open or a sync shows: a title, the
+/// current step with an "n of m" counter, one file name and a progress bar.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ProgressDialog {
+    title: String,
+    phase: String,
+    file: String,
+    /// Shown as "(done + 1 of total)" when `total` is known.
+    done: usize,
+    total: Option<usize>,
+    /// Bar position; `None` while no reliable total is known (indeterminate).
+    fraction: Option<f32>,
+}
+
+impl ProgressDialog {
+    /// Progress counted in items: the bar shows `done` of `total`.
+    fn counted(phase: &str, file: &Path, done: usize, total: Option<usize>) -> Self {
+        Self {
+            phase: phase.into(),
+            file: file_label(file),
+            done,
+            total,
+            fraction: total
+                .filter(|total| *total > 0)
+                .map(|total| (done as f32 / total as f32).clamp(0.0, 1.0)),
+            ..Default::default()
+        }
+    }
+
+    /// Progress of a sync. The step line names the step and, for Sync all, the
+    /// datasource ("k of n"); the file line follows rclone's active file. The bar
+    /// covers the whole sync: every step × target is one equal share, filled by
+    /// rclone's byte progress within the running transfer.
+    fn sync(progress: &remote::SyncProgress) -> Self {
+        let steps = remote::SYNC_STEPS.len();
+        let targets = progress.targets.max(1);
+        let mut phase = format!(
+            "Step {} of {steps}: {}",
+            progress.step + 1,
+            remote::SYNC_STEPS[progress.step]
+        );
+        if let Some(datasource) = progress.datasource {
+            phase.push_str(&format!(
+                " · {datasource} ({} of {targets})",
+                progress.target + 1
+            ));
+        }
+        let file = progress
+            .stats
+            .and_then(|stats| stats.active.first())
+            .map(|(name, percent)| format!("{name} ({percent}%)"))
+            .unwrap_or_else(|| format!("Checking {}", file_label(progress.local)));
+        let finished = (progress.step * targets + progress.target) as f32;
+        let current = progress
+            .stats
+            .and_then(|stats| stats.fraction())
+            .unwrap_or(0.0);
+        Self {
+            phase,
+            file,
+            // The counter is part of the step line.
+            total: None,
+            fraction: Some(((finished + current) / (steps * targets) as f32).clamp(0.0, 1.0)),
+            ..Default::default()
+        }
+    }
+}
+
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// One datasource row of the Remote Open clone dialog.
+#[derive(Clone, Debug, PartialEq)]
+struct CloneRow {
+    name: String,
+    /// Index into the clone targets; `None` when already cloned this session.
+    target: Option<usize>,
+    state: CloneState,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum CloneState {
+    /// Listing the remote projects.
+    Listing,
+    /// Copying previews; the fraction is `None` until rclone reports a total.
+    Copying(Option<f32>),
+    /// Already cloned in this session.
+    Skipped,
+}
+
+/// A datasource node of the Remote Open tree.
+#[derive(Clone, Debug, PartialEq)]
+struct TreeSource {
+    name: String,
+    /// Remote projects and their unprocessed previews, or why cloning failed.
+    projects: std::result::Result<Vec<TreeProject>, String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TreeProject {
+    name: String,
+    /// Previews without an own decision, or why they could not be counted.
+    unprocessed: std::result::Result<usize, String>,
+}
+
+/// Statistics of a project, computed by loading it as Open would.
+#[derive(Clone, Debug, PartialEq)]
+struct ProjectStats {
+    rows: Vec<model::OverviewRow>,
+    /// Frames without an own decision (exact, unlike the tree's estimate).
+    new: usize,
+    /// Problems found while loading, for example an unreadable status file.
+    problems: Vec<String>,
+}
+
+impl ProjectStats {
+    fn of(dataset: &Dataset) -> Self {
+        Self {
+            rows: model::overview(&dataset.frames),
+            new: dataset
+                .frames
+                .iter()
+                .filter(|frame| frame.own == Decision::New)
+                .count(),
+            problems: dataset.diagnostics.clone(),
+        }
+    }
+}
+
+/// The Remote Open project dialog and its selection.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RemoteTree {
+    sources: Vec<TreeSource>,
+    selected: Option<remote::Project>,
+    /// Project rows as drawn in the last frame (collapsed datasources hide
+    /// theirs), in order; Up/Down move along this list.
+    rows: Vec<remote::Project>,
+    /// Scroll the selected row into view in the next frame.
+    scroll: bool,
+}
+
+impl RemoteTree {
+    /// Moves the selection `steps` rows down (negative: up), without wrapping.
+    /// Without a selection, the first row is selected.
+    fn step(&mut self, steps: i32) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let position = self
+            .selected
+            .as_ref()
+            .and_then(|selected| self.rows.iter().position(|row| row == selected));
+        let target = match position {
+            Some(position) => (position as i32 + steps).clamp(0, self.rows.len() as i32 - 1),
+            None => 0,
+        } as usize;
+        self.selected = Some(self.rows[target].clone());
+        self.scroll = true;
+    }
+}
+
+enum Event {
+    Activity(String),
+    Progress(ProgressDialog),
+    Clone(usize, remote::CloneEvent),
+    Finished {
+        statuses: status::Statuses,
+        result: std::result::Result<Outcome, String>,
+    },
+    Image(PathBuf, std::result::Result<image::RgbaImage, String>),
+    /// Statistics of a project selected in Remote Open's tree.
+    Stats(PathBuf, std::result::Result<ProjectStats, String>),
+    Folder(Option<PathBuf>),
+    LastDirectory(PathBuf),
+}
+
+struct Texture {
+    path: PathBuf,
+    tiles: Vec<(Rect, TextureHandle)>,
+    size: Vec2,
+    bytes: usize,
+}
+
+pub struct App {
+    config_path: PathBuf,
+    config: Option<Config>,
+    cache_root: Option<PathBuf>,
+    user: Option<String>,
+    dataset: Dataset,
+    /// Directories whose previews form the open target; empty when none is open.
+    root: Vec<PathBuf>,
+    selected: Option<PathBuf>,
+    scroll_to_selected: bool,
+    filter: Filter,
+    textures: VecDeque<Texture>,
+    decoding: Option<PathBuf>,
+    shown: Option<PathBuf>,
+    failed_image: Option<PathBuf>,
+    image_requests: Option<mpsc::SyncSender<(PathBuf, model::Orientation)>>,
+    image_worker: Option<JoinHandle<()>>,
+    /// Single-slot requests to the statistics thread: project directory and user.
+    stats_requests: Option<mpsc::SyncSender<(PathBuf, Option<String>)>>,
+    stats_worker: Option<JoinHandle<()>>,
+    stats_cancel: Arc<AtomicBool>,
+    /// Statistics of projects selected in the open tree, and the request running.
+    stats: std::collections::HashMap<PathBuf, std::result::Result<ProjectStats, String>>,
+    stats_loading: Option<PathBuf>,
+    events: mpsc::Receiver<Event>,
+    tx: mpsc::SyncSender<Event>,
+    worker: Option<JoinHandle<()>>,
+    cancel: Arc<AtomicBool>,
+    busy: bool,
+    activity: String,
+    diagnostics: Vec<String>,
+    show_diagnostics: bool,
+    /// Messages added since the Diagnostics window was last opened.
+    unseen_diagnostics: usize,
+    /// Datasources cloned this session, with their remote project names.
+    cloned: BTreeMap<String, Vec<String>>,
+    /// Remote Open's clone dialog, one row per enabled datasource.
+    clone_dialog: Option<Vec<CloneRow>>,
+    /// Remote Open's project tree, after cloning.
+    remote_tree: Option<RemoteTree>,
+    /// Delete confirmation, after the originals were checked.
+    delete_plan: Option<DeletePlan>,
+    /// The running operation is an Open...: its result brings its own FITS links.
+    opening: bool,
+    one_to_one: bool,
+    focus: Option<[f32; 2]>,
+    table_focused: bool,
+    allow_close: bool,
+    close_prompt: bool,
+    folder_dialog: bool,
+    reload_prompt: bool,
+    progress_dialog: Option<ProgressDialog>,
+    /// Explicit `createImageCache` path from `--create-image-cache`.
+    create_image_cache: Option<PathBuf>,
+    /// Tonight's altitudes for the loaded target, recomputed when the target or
+    /// the night changes.
+    night: Option<(sky::Place, sky::Night)>,
+    /// Frames decided since the filter last changed. They stay visible even if
+    /// they no longer match, so a decision never shrinks the filtered list; only
+    /// a filter change (or a new load) does.
+    pinned: std::collections::HashSet<PathBuf>,
+}
+
+/// Start-up options from the command line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Options {
+    /// Directory opened at start-up, as if chosen with Open...
+    pub directory: Option<PathBuf>,
+    /// `createImageCache` executable to use instead of searching beside rBlink
+    /// and on `PATH`.
+    pub create_image_cache: Option<PathBuf>,
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, options: Options) -> Self {
+        let Options {
+            directory: initial,
+            create_image_cache,
+        } = options;
+        theme::apply(ctx);
+        let (tx, events) = mpsc::sync_channel(64);
+        let mut diagnostics = vec![];
+        // rBlink.json is beside the executable or up to two directories above it.
+        let located = match std::env::current_exe() {
+            Ok(executable) => config::locate(&executable).map_err(|searched| {
+                let searched: Vec<String> =
+                    searched.iter().map(|p| p.display().to_string()).collect();
+                format!(
+                    "{} not found (searched {}). Copy rBlink.json.sample to one of these \
+                     places and configure your remotes.",
+                    config::FILE_NAME,
+                    searched.join(", ")
+                )
+            }),
+            Err(error) => Err(format!("locating application configuration: {error}")),
+        };
+        let (config_path, config) = match located {
+            Ok(path) => match Config::load(&path) {
+                Ok(config) => (path, Some(config)),
+                Err(error) => {
+                    diagnostics.push(format!(
+                        "{error:#}. Fix the file or replace it with a copy of rBlink.json.sample."
+                    ));
+                    (path, None)
+                }
+            },
+            Err(message) => {
+                diagnostics.push(message);
+                (PathBuf::new(), None)
+            }
+        };
+        let user = match config::username() {
+            Ok(user) => Some(user),
+            Err(error) => {
+                diagnostics.push(error.to_string());
+                None
+            }
+        };
+        let cache_root = directories::ProjectDirs::from("", "", "rBlink")
+            .map(|dirs| dirs.cache_dir().to_path_buf());
+        if cache_root.is_none() {
+            diagnostics.push("Cannot locate the OS cache directory".into());
+        }
+        let (requests, receiver) = mpsc::sync_channel::<(PathBuf, model::Orientation)>(1);
+        let image_tx = tx.clone();
+        let worker_ctx = ctx.clone();
+        let image_worker = std::thread::spawn(move || {
+            while let Ok((path, orientation)) = receiver.recv() {
+                let result = cache::decode(&path, orientation)
+                    .map_err(|error| format!("{}: {error:#}", path.display()));
+                if image_tx.send(Event::Image(path, result)).is_err() {
+                    break;
+                }
+                worker_ctx.request_repaint();
+            }
+        });
+        let (stats_requests, stats_receiver) = mpsc::sync_channel::<(PathBuf, Option<String>)>(1);
+        let stats_tx = tx.clone();
+        let stats_ctx = ctx.clone();
+        let stats_cancel = Arc::new(AtomicBool::new(false));
+        let stop = stats_cancel.clone();
+        let stats_worker = std::thread::spawn(move || {
+            while let Ok((directory, user)) = stats_receiver.recv() {
+                let result = cache::load(&directory, user.as_deref(), &stop)
+                    .map(|dataset| ProjectStats::of(&dataset))
+                    .map_err(|error| format!("{error:#}"));
+                if stats_tx.send(Event::Stats(directory, result)).is_err() {
+                    break;
+                }
+                stats_ctx.request_repaint();
+            }
+        });
+        let mut app = Self {
+            config_path,
+            config,
+            cache_root,
+            user,
+            dataset: Dataset::default(),
+            root: vec![],
+            selected: None,
+            scroll_to_selected: true,
+            filter: Filter::All,
+            textures: VecDeque::new(),
+            decoding: None,
+            shown: None,
+            failed_image: None,
+            image_requests: Some(requests),
+            image_worker: Some(image_worker),
+            stats_requests: Some(stats_requests),
+            stats_worker: Some(stats_worker),
+            stats_cancel,
+            stats: Default::default(),
+            stats_loading: None,
+            events,
+            tx,
+            worker: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            busy: false,
+            activity: "Open a preview directory or FITS directory to begin.".into(),
+            diagnostics: vec![],
+            show_diagnostics: false,
+            unseen_diagnostics: 0,
+            cloned: BTreeMap::new(),
+            clone_dialog: None,
+            remote_tree: None,
+            delete_plan: None,
+            opening: false,
+            one_to_one: false,
+            focus: None,
+            table_focused: false,
+            allow_close: false,
+            close_prompt: false,
+            folder_dialog: false,
+            reload_prompt: false,
+            progress_dialog: None,
+            create_image_cache,
+            night: None,
+            pinned: Default::default(),
+        };
+        // Start-up problems (for example a missing rBlink.json) are reported like
+        // any other diagnostic: status line plus highlighted Diagnostics button.
+        for message in diagnostics {
+            app.error(message);
+        }
+        if let Some(path) = &app.create_image_cache {
+            if let Err(error) = process::explicit_executable(path) {
+                app.error(format!("--create-image-cache: {error:#}"));
+            }
+        }
+        if let Some(path) = initial {
+            app.start(Action::Open(path), ctx);
+        }
+        app
+    }
+
+    fn error(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        // Never open the Diagnostics window by itself: that would take input away
+        // from the table. Show the message in the status line and flag the button.
+        self.activity = message
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect();
+        self.diagnostics.push(message);
+        if self.diagnostics.len() > 200 {
+            self.diagnostics.remove(0);
+        }
+        if !self.show_diagnostics {
+            self.unseen_diagnostics = (self.unseen_diagnostics + 1).min(self.diagnostics.len());
+        }
+    }
+
+    fn start(&mut self, action: Action, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.opening = matches!(action, Action::Open(_));
+        let title = match &action {
+            Action::Open(_) => Some("Opening folder".to_string()),
+            Action::Sync => Some("Syncing all datasources".to_string()),
+            Action::SyncProject(project, _) => {
+                Some(format!("Syncing {} / {}", project.source, project.name))
+            }
+            _ => None,
+        };
+        self.progress_dialog = title.map(|title| ProgressDialog {
+            title,
+            phase: "Saving decisions".into(),
+            ..Default::default()
+        });
+        self.clone_dialog = match &action {
+            Action::RemoteOpen(targets) => Some(self.clone_rows(targets)),
+            _ => None,
+        };
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.activity = "Saving decisions and preparing operation...".into();
+        let mut statuses = self.dataset.statuses.clone();
+        let config = self.config.clone();
+        let config_path = self.config_path.clone();
+        let user = self.user.clone();
+        let root = self.root.clone();
+        let cache_root = self.cache_root.clone();
+        let create_image_cache = self.create_image_cache.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let cancel = self.cancel.clone();
+        let known = self.cloned.clone();
+        self.worker = Some(std::thread::spawn(move || {
+            let result = (|| -> Result<Outcome> {
+                if !matches!(action, Action::Reload) {
+                    status::save(&mut statuses, user.as_deref())?;
+                }
+                let activity = |message| {
+                    let _ = tx.try_send(Event::Activity(message));
+                    ctx.request_repaint();
+                };
+                let sync_progress = |progress: remote::SyncProgress| {
+                    let _ = tx.try_send(Event::Progress(ProgressDialog::sync(&progress)));
+                    ctx.request_repaint();
+                };
+                match action {
+                    Action::Save => Ok(Outcome::Saved),
+                    Action::Reload => {
+                        anyhow::ensure!(!root.is_empty(), "no preview directory is open");
+                        let dataset = cache::load_with_progress(
+                            &root,
+                            user.as_deref(),
+                            &cancel,
+                            &|_, _, _| {},
+                        )?;
+                        Ok(Outcome::Loaded(root, dataset))
+                    }
+                    Action::Close => Ok(Outcome::Close),
+                    Action::PrepareDelete(files) => {
+                        let mut plan = DeletePlan::default();
+                        for mut file in files {
+                            match regular_file_size(&file.original) {
+                                Ok(size) => {
+                                    file.size = size;
+                                    plan.files.push(file);
+                                }
+                                Err(error) => plan
+                                    .problems
+                                    .push(format!("{}: {error:#}", file.original.display())),
+                            }
+                        }
+                        Ok(Outcome::DeletePlan(plan))
+                    }
+                    Action::Delete(files) => {
+                        let (mut deleted, mut failures) = (vec![], vec![]);
+                        for file in files {
+                            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+                            activity(format!("Deleting {}", file.original.display()));
+                            // Checked again: still a regular file at that path, never a link.
+                            let result = regular_file_size(&file.original).and_then(|_| {
+                                std::fs::remove_file(&file.original).with_context(|| {
+                                    format!("deleting {}", file.original.display())
+                                })
+                            });
+                            match result {
+                                Ok(()) => deleted.push(file.preview),
+                                Err(error) => failures.push(format!("{error:#}")),
+                            }
+                        }
+                        Ok(Outcome::Deleted { deleted, failures })
+                    }
+                    Action::Open(path) => {
+                        let report = |phase: &str, file: &Path, done, total| {
+                            let _ = tx.try_send(Event::Progress(ProgressDialog::counted(
+                                phase, file, done, total,
+                            )));
+                            ctx.request_repaint();
+                        };
+                        report("Scanning folder", &path, 0, None);
+                        let (_, fits, diagnostics) = cache::discover(&path, &cancel)?;
+                        let mut notices = diagnostics;
+                        let load_root = if fits.is_empty() {
+                            vec![path.clone()]
+                        } else {
+                            let cache_root = cache_root.context("no OS cache directory")?;
+                            let program = match &create_image_cache {
+                                Some(path) => process::explicit_executable(path),
+                                None => process::executable("createImageCache"),
+                            }
+                            .context("opening a FITS folder needs createImageCache")?;
+                            // createImageCache names the cache directory of these previews:
+                            // <cache root>/<alias>/<object>/<FITS stem>.jpg.
+                            report("Detecting telescope and object", &path, 0, None);
+                            let project = process::detect_alias_object(&program, &path, &cancel)?
+                                .below(&cache_root);
+                            let check = |progress: &dyn Fn(usize, usize, &Path)| {
+                                cache::incomplete_previews(&project, &fits, &cancel, progress)
+                            };
+                            let incomplete = check(&|done, total, file| {
+                                report("Checking previews", file, done, Some(total))
+                            })?;
+                            // Run createImageCache only when a FITS file has no preview or
+                            // its preview lacks metadata fields.
+                            if !incomplete.is_empty() {
+                                std::fs::create_dir_all(&cache_root)?;
+                                activity("Generating previews with createImageCache...".into());
+                                report("Generating previews", Path::new(""), 0, Some(fits.len()));
+                                // createImageCache prints "Working on <file>" once per FITS file.
+                                let started = std::cell::Cell::new(0);
+                                let generator = |message: String| {
+                                    if let Some(file) = message.strip_prefix("Working on ") {
+                                        started.set(started.get() + 1);
+                                        report(
+                                            "Generating previews",
+                                            Path::new(file),
+                                            started.get() - 1,
+                                            Some(fits.len()),
+                                        );
+                                    }
+                                    activity(message);
+                                };
+                                let result = process::stream(
+                                    &program,
+                                    &[
+                                        "--basedir".into(),
+                                        path.as_os_str().into(),
+                                        "--targetdir".into(),
+                                        cache_root.as_os_str().into(),
+                                    ],
+                                    &cancel,
+                                    &generator,
+                                );
+                                if let Err(error) = result {
+                                    anyhow::ensure!(
+                                        !cancel.load(Ordering::Relaxed),
+                                        "operation cancelled"
+                                    );
+                                    notices.push(format!(
+                                        "Preview generation was incomplete: {error:#}"
+                                    ));
+                                }
+                                let incomplete = check(&|_, _, _| {})?;
+                                if !incomplete.is_empty() {
+                                    notices.push(format!(
+                                        "{} of {} FITS files in {} still have no complete preview \
+                                         in {}",
+                                        incomplete.len(),
+                                        fits.len(),
+                                        path.display(),
+                                        project.display()
+                                    ));
+                                }
+                            }
+                            if project.is_dir() {
+                                vec![project]
+                            } else {
+                                notices.push(format!(
+                                    "No previews were found for the FITS files in {} ({} does \
+                                     not exist)",
+                                    path.display(),
+                                    project.display()
+                                ));
+                                vec![]
+                            }
+                        };
+                        let mut dataset = cache::load_with_progress(
+                            &load_root,
+                            user.as_deref(),
+                            &cancel,
+                            &|done, total, file| {
+                                report("Loading previews", file, done, Some(total))
+                            },
+                        )?;
+                        dataset.diagnostics.extend(notices);
+                        // Only a FITS open knows the originals of its previews.
+                        if !fits.is_empty() {
+                            let links = cache::link_originals(&mut dataset.frames, &fits);
+                            dataset.diagnostics.extend(links);
+                        }
+                        if config.is_some() {
+                            match config::save_last_dir(&config_path, &path) {
+                                Ok(()) => {
+                                    let _ = tx.send(Event::LastDirectory(path));
+                                }
+                                Err(error) => {
+                                    dataset
+                                        .diagnostics
+                                        .push(format!("saving last directory: {error:#}"));
+                                }
+                            }
+                        }
+                        Ok(Outcome::Loaded(load_root, dataset))
+                    }
+                    Action::RemoteOpen(targets) => {
+                        let config = config.context("Remote Open requires a valid rBlink.json")?;
+                        let cache_root = cache_root.context("no OS cache directory")?;
+                        let user = user.context("no OS username")?;
+                        activity("Cloning remote previews...".into());
+                        let report = |index, event| {
+                            let _ = tx.try_send(Event::Clone(index, event));
+                            ctx.request_repaint();
+                        };
+                        let results = remote::clone_datasources(&targets, &cancel, &report);
+                        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+                        let mut cloned = vec![];
+                        let mut remote: BTreeMap<String, std::result::Result<Vec<String>, String>> =
+                            known
+                                .into_iter()
+                                .map(|(name, projects)| (name, Ok(projects)))
+                                .collect();
+                        for (target, result) in targets.iter().zip(results) {
+                            let result = result.map_err(|error| format!("{error:#}"));
+                            if let Ok(projects) = &result {
+                                cloned.push((target.name.clone(), projects.clone()));
+                            }
+                            remote.insert(target.name.clone(), result);
+                        }
+                        activity("Counting unprocessed previews...".into());
+                        let tree = config
+                            .datasources
+                            .iter()
+                            .filter(|(_, source)| source.enabled)
+                            .filter_map(|(name, _)| {
+                                let projects = remote.remove(name)?.map(|projects| {
+                                    projects
+                                        .into_iter()
+                                        .map(|project| {
+                                            let directory = cache_root.join(name).join(&project);
+                                            TreeProject {
+                                                unprocessed: cache::unprocessed_previews(
+                                                    &directory, &user, &cancel,
+                                                )
+                                                .map_err(|error| format!("{error:#}")),
+                                                name: project,
+                                            }
+                                        })
+                                        .collect()
+                                });
+                                Some(TreeSource {
+                                    name: name.clone(),
+                                    projects,
+                                })
+                            })
+                            .collect();
+                        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+                        Ok(Outcome::Remote { cloned, tree })
+                    }
+                    Action::Sync => {
+                        let config = config.context("Sync requires a valid rBlink.json")?;
+                        let destination = cache_root.context("no OS cache directory")?;
+                        let user = user.context("no OS username")?;
+                        remote::sync(
+                            &config,
+                            &destination,
+                            None,
+                            &user,
+                            &cancel,
+                            &activity,
+                            &sync_progress,
+                        )?;
+                        if root.is_empty() {
+                            // Nothing was open: keep the empty state instead of picking
+                            // some target from the whole cache.
+                            return Ok(Outcome::Synced);
+                        }
+                        let dataset =
+                            cache::load_with_progress(&root, Some(&user), &cancel, &|_, _, _| {})?;
+                        Ok(Outcome::Loaded(root, dataset))
+                    }
+                    Action::SyncProject(project, local) => {
+                        let config = config.context("Sync requires a valid rBlink.json")?;
+                        let destination = cache_root.context("no OS cache directory")?;
+                        // Checked again here so no caller can sync a directory outside the cache.
+                        let checked = project_in_cache(Some(&destination), &local)?;
+                        anyhow::ensure!(
+                            (checked.source.as_str(), checked.name.as_str())
+                                == (project.source.as_str(), project.name.as_str()),
+                            "project {}/{} does not match {}",
+                            project.source,
+                            project.name,
+                            local.display()
+                        );
+                        let user = user.context("no OS username")?;
+                        remote::sync(
+                            &config,
+                            &destination,
+                            Some((&project.source, &project.name, &local)),
+                            &user,
+                            &cancel,
+                            &activity,
+                            &sync_progress,
+                        )?;
+                        Ok(Outcome::Loaded(
+                            vec![local.clone()],
+                            cache::load(&local, Some(&user), &cancel)?,
+                        ))
+                    }
+                }
+            })()
+            .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(Event::Finished { statuses, result });
+            ctx.request_repaint();
+        }));
+    }
+
+    fn events(&mut self, ctx: &egui::Context) {
+        for _ in 0..64 {
+            let Ok(event) = self.events.try_recv() else {
+                break;
+            };
+            match event {
+                Event::Activity(message) => self.activity = message,
+                Event::Stats(directory, result) => {
+                    self.stats_loading = None;
+                    // Results arriving after the tree closed are not needed any more.
+                    if self.remote_tree.is_some() {
+                        self.stats.insert(directory, result);
+                    }
+                }
+                Event::Clone(index, event) => {
+                    let row = self
+                        .clone_dialog
+                        .iter_mut()
+                        .flatten()
+                        .find(|row| row.target == Some(index));
+                    if let Some(row) = row {
+                        row.state = match event {
+                            remote::CloneEvent::Copying => CloneState::Copying(None),
+                            remote::CloneEvent::Stats(stats) => {
+                                CloneState::Copying(stats.fraction())
+                            }
+                        };
+                    }
+                }
+                Event::Progress(progress) => {
+                    if let Some(dialog) = self.progress_dialog.as_mut().filter(|_| self.busy) {
+                        // The title is fixed when the operation starts.
+                        *dialog = ProgressDialog {
+                            title: std::mem::take(&mut dialog.title),
+                            ..progress
+                        };
+                    }
+                }
+                Event::LastDirectory(path) => {
+                    if let Some(config) = &mut self.config {
+                        config.last_dir = path;
+                    }
+                }
+                Event::Folder(path) => {
+                    self.folder_dialog = false;
+                    if let Some(path) = path {
+                        self.start(Action::Open(path), ctx);
+                    }
+                }
+                Event::Image(path, result) => {
+                    self.decoding = None;
+                    if !self.dataset.frames.iter().any(|frame| frame.path == path) {
+                        continue;
+                    }
+                    match result {
+                        Ok(image) => {
+                            let bytes = image.len();
+                            let size = Vec2::new(image.width() as f32, image.height() as f32);
+                            let limit = ctx.input(|i| i.max_texture_side).max(1);
+                            let mut tiles = vec![];
+                            for y in (0..image.height()).step_by(limit) {
+                                for x in (0..image.width()).step_by(limit) {
+                                    let width = (image.width() - x).min(limit as u32);
+                                    let height = (image.height() - y).min(limit as u32);
+                                    let crop =
+                                        image::imageops::crop_imm(&image, x, y, width, height)
+                                            .to_image();
+                                    let color = egui::ColorImage::from_rgba_unmultiplied(
+                                        [width as usize, height as usize],
+                                        crop.as_raw(),
+                                    );
+                                    let bounds = Rect::from_min_max(
+                                        Pos2::new(x as f32 / size.x, y as f32 / size.y),
+                                        Pos2::new(
+                                            (x + width) as f32 / size.x,
+                                            (y + height) as f32 / size.y,
+                                        ),
+                                    );
+                                    tiles.push((
+                                        bounds,
+                                        ctx.load_texture(
+                                            "preview",
+                                            color,
+                                            egui::TextureOptions::LINEAR,
+                                        ),
+                                    ));
+                                }
+                            }
+                            while !self.textures.is_empty()
+                                && (self.textures.len() >= 3
+                                    || self.textures.iter().map(|t| t.bytes).sum::<usize>() + bytes
+                                        > 128 * 1024 * 1024)
+                            {
+                                self.textures.pop_front();
+                            }
+                            self.textures.push_back(Texture {
+                                path,
+                                tiles,
+                                size,
+                                bytes,
+                            });
+                        }
+                        Err(error) => {
+                            self.failed_image = Some(path);
+                            self.error(error);
+                        }
+                    }
+                }
+                Event::Finished { statuses, result } => {
+                    self.busy = false;
+                    self.progress_dialog = None;
+                    self.clone_dialog = None;
+                    self.table_focused = true;
+                    if let Some(worker) = self.worker.take() {
+                        if worker.is_finished() && worker.join().is_err() {
+                            self.error("Background operation panicked");
+                        }
+                    }
+                    self.dataset.statuses = statuses;
+                    match result {
+                        Ok(Outcome::Saved) => self.activity = "Decisions saved.".into(),
+                        Ok(Outcome::Synced) => {
+                            self.activity = "Sync complete. Open a folder to review.".into();
+                        }
+                        Ok(Outcome::Close) => {
+                            self.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Ok(Outcome::DeletePlan(plan)) => {
+                            if plan.files.is_empty() {
+                                for problem in &plan.problems {
+                                    self.error(problem.clone());
+                                }
+                                self.activity = "Nothing to delete; see diagnostics.".into();
+                            } else {
+                                self.delete_plan = Some(plan);
+                            }
+                        }
+                        Ok(Outcome::Deleted { deleted, failures }) => {
+                            for frame in &mut self.dataset.frames {
+                                if deleted.contains(&frame.path) {
+                                    frame.original = None;
+                                }
+                            }
+                            for failure in &failures {
+                                self.error(failure.clone());
+                            }
+                            self.activity = format!(
+                                "Deleted {} FITS original(s){}.",
+                                deleted.len(),
+                                if failures.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("; {} failed, see diagnostics", failures.len())
+                                }
+                            );
+                        }
+                        Ok(Outcome::Remote { cloned, tree }) => {
+                            for (name, projects) in cloned {
+                                self.cloned.insert(name, projects);
+                            }
+                            for source in &tree {
+                                if let Err(error) = &source.projects {
+                                    self.error(format!("Remote Open, {}: {error}", source.name));
+                                }
+                            }
+                            self.remote_tree = Some(RemoteTree {
+                                sources: tree,
+                                ..Default::default()
+                            });
+                            self.activity = "Choose a project to open.".into();
+                        }
+                        Ok(Outcome::Loaded(root, dataset)) => {
+                            for message in &dataset.diagnostics {
+                                self.error(message.clone());
+                            }
+                            // A different target replaces everything: grid, statuses,
+                            // selection, zoom focus and cached textures.
+                            let same_target = self.root == root;
+                            let old = self.selected.take().filter(|_| same_target);
+                            if !same_target {
+                                self.focus = None;
+                            }
+                            let mut dataset = dataset;
+                            if same_target && !self.opening {
+                                // Reload and sync keep the originals linked by the FITS open;
+                                // an Open... only has the links it found itself.
+                                let known: std::collections::HashMap<&PathBuf, &PathBuf> = self
+                                    .dataset
+                                    .frames
+                                    .iter()
+                                    .filter_map(|f| Some((&f.path, f.original.as_ref()?)))
+                                    .collect();
+                                for frame in &mut dataset.frames {
+                                    if frame.original.is_none() {
+                                        frame.original =
+                                            known.get(&frame.path).map(|p| (*p).clone());
+                                    }
+                                }
+                            }
+                            self.dataset = dataset;
+                            self.root = root;
+                            self.pinned.clear();
+                            self.selected = old
+                                .filter(|path| self.dataset.frames.iter().any(|f| &f.path == path))
+                                .or_else(|| self.dataset.frames.first().map(|f| f.path.clone()));
+                            self.textures.clear();
+                            self.shown = None;
+                            self.failed_image = None;
+                            let target = self
+                                .dataset
+                                .target
+                                .as_ref()
+                                .map(|target| format!(" of {}", target.label()))
+                                .unwrap_or_default();
+                            self.activity = match self.root.as_slice() {
+                                [directory] => format!(
+                                    "{} previews{target} loaded from {}",
+                                    self.dataset.frames.len(),
+                                    directory.display()
+                                ),
+                                directories => format!(
+                                    "{} previews{target} loaded from {} directories",
+                                    self.dataset.frames.len(),
+                                    directories.len()
+                                ),
+                            };
+                            if same_target {
+                                self.reconcile_selection();
+                            } else {
+                                // A newly opened target starts with the useful filter.
+                                self.set_filter(preset_filter(&self.dataset.frames));
+                            }
+                            self.scroll_to_selected = true;
+                        }
+                        Err(error) => {
+                            self.activity = "Operation stopped; see diagnostics.".into();
+                            self.error(error);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The FITS originals of the frames the current user discarded.
+    fn delete_candidates(&self) -> Vec<DeleteFile> {
+        self.dataset
+            .frames
+            .iter()
+            .filter(|frame| frame.own == Decision::Discarded)
+            .filter_map(|frame| {
+                Some(DeleteFile {
+                    preview: frame.path.clone(),
+                    original: frame.original.clone()?,
+                    size: 0,
+                    kept_by_others: frame.others == Decision::Kept,
+                })
+            })
+            .collect()
+    }
+
+    /// Confirmation of a delete: folder, count, size, the exact files, and a
+    /// warning for frames other reviewers kept.
+    fn delete_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(plan) = self.delete_plan.clone() else {
+            return;
+        };
+        let mut confirmed = false;
+        let mut cancelled = false;
+        egui::Modal::new(egui::Id::new("delete-dialog"))
+            .frame(theme::dark_dialog())
+            .backdrop_color(Color32::from_black_alpha(170))
+            .show(ctx, |ui| {
+                ui.set_width(620.0);
+                ui.label(
+                    egui::RichText::new("Delete FITS originals permanently?")
+                        .strong()
+                        .size(16.0)
+                        .color(Color32::WHITE),
+                );
+                ui.add_space(4.0);
+                let bytes: u64 = plan.files.iter().map(|file| file.size).sum();
+                let folders: std::collections::BTreeSet<_> = plan
+                    .files
+                    .iter()
+                    .filter_map(|file| file.original.parent())
+                    .collect();
+                ui.label(format!(
+                    "{} file(s), {:.1} MiB, in {}",
+                    plan.files.len(),
+                    bytes as f64 / 1_048_576.0,
+                    folders
+                        .iter()
+                        .map(|folder| folder.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                ui.label(
+                    egui::RichText::new(
+                        "These files are deleted from disk and cannot be restored. Previews and \
+                         decisions are kept.",
+                    )
+                    .color(theme::WARNING),
+                );
+                let kept = plan.files.iter().filter(|file| file.kept_by_others).count();
+                if kept > 0 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{kept} of them were kept by another reviewer."
+                        ))
+                        .color(theme::WARNING),
+                    );
+                }
+                for problem in &plan.problems {
+                    ui.label(
+                        egui::RichText::new(format!("Skipped: {problem}"))
+                            .small()
+                            .color(theme::MUTED),
+                    );
+                }
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("delete-files")
+                    .max_height(180.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for file in &plan.files {
+                            let text =
+                                egui::RichText::new(file.original.display().to_string()).small();
+                            let text = if file.kept_by_others {
+                                text.color(theme::WARNING)
+                            } else {
+                                text
+                            };
+                            ui.label(text);
+                        }
+                    });
+                ui.separator();
+                // The FITS files that stay, grouped like the statistics page.
+                ui.label(
+                    egui::RichText::new("REMAINING AFTER DELETION")
+                        .size(STATISTICS_FONT_SIZE)
+                        .strong()
+                        .color(theme::ACCENT),
+                );
+                let remaining = remaining_after_delete(&self.dataset.frames, &plan);
+                egui::ScrollArea::vertical()
+                    .id_salt("delete-remaining")
+                    .max_height(220.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        statistics_grid(ui, "delete-remaining-grid", &remaining);
+                    });
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() {
+                        cancelled = true;
+                    }
+                    if ui
+                        .button(
+                            egui::RichText::new(format!("Delete {} files", plan.files.len()))
+                                .color(theme::WARNING),
+                        )
+                        .clicked()
+                    {
+                        confirmed = true;
+                    }
+                });
+            });
+        if cancelled {
+            self.delete_plan = None;
+        } else if confirmed {
+            self.delete_plan = None;
+            // Only frames that are still discarded and still linked.
+            let current = self.delete_candidates();
+            let files = plan
+                .files
+                .into_iter()
+                .filter(|file| {
+                    current
+                        .iter()
+                        .any(|c| c.preview == file.preview && c.original == file.original)
+                })
+                .collect();
+            self.start(Action::Delete(files), ctx);
+        }
+    }
+
+    /// Remote Open: clone every enabled datasource not yet cloned this session,
+    /// then show the project tree.
+    fn remote_open(&mut self, ctx: &egui::Context) {
+        let (Some(config), Some(cache_root)) = (&self.config, &self.cache_root) else {
+            self.error("Remote Open requires a valid rBlink.json and an OS cache directory");
+            return;
+        };
+        let targets = config
+            .datasources
+            .iter()
+            .filter(|(name, source)| source.enabled && !self.cloned.contains_key(*name))
+            .map(|(name, source)| remote::CloneTarget {
+                name: name.clone(),
+                remote: source.cache.clone(),
+                local: cache_root.join(name),
+            })
+            .collect();
+        self.start(Action::RemoteOpen(targets), ctx);
+    }
+
+    /// One clone-dialog row per enabled datasource, in configuration order.
+    fn clone_rows(&self, targets: &[remote::CloneTarget]) -> Vec<CloneRow> {
+        let Some(config) = &self.config else {
+            return vec![];
+        };
+        config
+            .datasources
+            .iter()
+            .filter(|(_, source)| source.enabled)
+            .map(|(name, _)| {
+                let target = targets.iter().position(|target| &target.name == name);
+                CloneRow {
+                    name: name.clone(),
+                    target,
+                    state: if target.is_some() {
+                        CloneState::Listing
+                    } else {
+                        CloneState::Skipped
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// Modal dialog while Remote Open clones: one row per datasource with its
+    /// name and a progress bar.
+    fn clone_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(rows) = self.clone_dialog.clone() else {
+            return;
+        };
+        egui::Modal::new(egui::Id::new("clone-dialog")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(
+                egui::RichText::new("Cloning remote previews")
+                    .strong()
+                    .size(16.0),
+            );
+            ui.add_space(6.0);
+            egui::Grid::new("clone-rows")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    for row in &rows {
+                        ui.label(&row.name);
+                        let bar = match row.state {
+                            CloneState::Listing => egui::ProgressBar::new(0.0)
+                                .animate(true)
+                                .text("Listing projects"),
+                            CloneState::Copying(Some(fraction)) => {
+                                egui::ProgressBar::new(fraction).show_percentage()
+                            }
+                            CloneState::Copying(None) => egui::ProgressBar::new(0.0)
+                                .animate(true)
+                                .text("Copying previews"),
+                            CloneState::Skipped => {
+                                egui::ProgressBar::new(1.0).text("Already cloned in this session")
+                            }
+                        };
+                        ui.add(bar.desired_width(320.0));
+                        ui.end_row();
+                    }
+                });
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Cancel").clicked() {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+            });
+        });
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+
+    /// Modal project tree after cloning. Double-clicking a row, or selecting it
+    /// and pressing OK, syncs and opens that project.
+    fn remote_tree_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut tree) = self.remote_tree.take() else {
+            return;
+        };
+        let mut chosen = None;
+        let mut close = false;
+        // Keyboard: Up/Down move the selection (every queued press counts),
+        // Enter opens the selected project, Escape cancels.
+        let (steps, enter, escape) = ctx.input_mut(|input| {
+            let mut steps = 0;
+            let (mut enter, mut escape) = (false, false);
+            input.events.retain(|event| match event {
+                egui::Event::Key {
+                    key: key @ (Key::ArrowUp | Key::ArrowDown | Key::Enter | Key::Escape),
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !(modifiers.ctrl || modifiers.alt || modifiers.command) => {
+                    match key {
+                        Key::ArrowUp => steps -= 1,
+                        Key::ArrowDown => steps += 1,
+                        Key::Enter => enter = true,
+                        _ => escape = true,
+                    }
+                    false
+                }
+                _ => true,
+            });
+            (steps, enter, escape)
+        });
+        if steps != 0 {
+            tree.step(steps);
+            // Keep egui's arrow-key focus navigation from moving to the buttons.
+            ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+        }
+        if enter {
+            chosen = tree.selected.clone();
+        }
+        close |= escape;
+        let mut rows = vec![];
+        let scroll = std::mem::take(&mut tree.scroll);
+        let cache_root = self.cache_root.clone();
+        let directory = |project: &remote::Project| {
+            cache_root
+                .as_ref()
+                .map(|root| root.join(&project.source).join(&project.name))
+        };
+        let selected_dir = tree.selected.as_ref().and_then(directory);
+        self.request_stats(selected_dir.as_deref());
+        let stats = &self.stats;
+        egui::Modal::new(egui::Id::new("remote-tree"))
+            .frame(theme::dark_dialog())
+            .backdrop_color(Color32::from_black_alpha(170))
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                // Dark list: headers and hovered rows stay dark so bold rows stand out.
+                let visuals = ui.visuals_mut();
+                visuals.widgets.hovered.weak_bg_fill = theme::STRIPE;
+                visuals.widgets.hovered.bg_fill = theme::STRIPE;
+                visuals.widgets.inactive.weak_bg_fill = theme::BACKGROUND;
+                visuals.widgets.active.weak_bg_fill = theme::STRIPE;
+                ui.label(egui::RichText::new("Remote projects").strong().size(16.0));
+                ui.label(
+                    egui::RichText::new("Bold: previews without your decision")
+                        .small()
+                        .color(theme::MUTED),
+                );
+                ui.add_space(6.0);
+                // The tree keeps one height; the statistics get their own area.
+                egui::ScrollArea::vertical()
+                    .id_salt("remote-tree-scroll")
+                    .min_scrolled_height(REMOTE_TREE_HEIGHT)
+                    .max_height(REMOTE_TREE_HEIGHT)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for source in &tree.sources {
+                            egui::CollapsingHeader::new(
+                                egui::RichText::new(&source.name)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .id_salt(("remote-source", &source.name))
+                            .default_open(true)
+                            .show(ui, |ui| match &source.projects {
+                                Err(error) => {
+                                    ui.label(
+                                        egui::RichText::new(format!("Clone failed: {error}"))
+                                            .color(theme::WARNING),
+                                    );
+                                }
+                                Ok(projects) if projects.is_empty() => {
+                                    ui.label(
+                                        egui::RichText::new("No projects").color(theme::MUTED),
+                                    );
+                                }
+                                Ok(projects) => {
+                                    for project in projects {
+                                        let id = remote::Project {
+                                            source: source.name.clone(),
+                                            name: project.name.clone(),
+                                        };
+                                        // Once its statistics are loaded, the exact number of
+                                        // undecided frames replaces the estimate.
+                                        let exact = directory(&id)
+                                            .and_then(|dir| stats.get(&dir))
+                                            .and_then(|stats| stats.as_ref().ok())
+                                            .map(|stats| stats.new);
+                                        let count =
+                                            exact.or(project.unprocessed.as_ref().ok().copied());
+                                        let (count, open) = match count {
+                                            Some(count) => (count.to_string(), count > 0),
+                                            None => ("?".to_string(), false),
+                                        };
+                                        let response = project_row(
+                                            ui,
+                                            &project.name,
+                                            &count,
+                                            open,
+                                            tree.selected.as_ref() == Some(&id),
+                                        );
+                                        let response = match &project.unprocessed {
+                                            Err(error) => response.on_hover_text(error),
+                                            Ok(_) => response,
+                                        };
+                                        if scroll && tree.selected.as_ref() == Some(&id) {
+                                            response.scroll_to_me(None);
+                                        }
+                                        if response.clicked() {
+                                            tree.selected = Some(id.clone());
+                                        }
+                                        rows.push(id.clone());
+                                        if response.double_clicked() {
+                                            chosen = Some(id);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                ui.separator();
+                project_statistics(
+                    ui,
+                    tree.selected.as_ref(),
+                    selected_dir.as_ref().and_then(|dir| stats.get(dir)),
+                );
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                    if ui
+                        .add_enabled(tree.selected.is_some(), egui::Button::new("OK"))
+                        .clicked()
+                    {
+                        chosen = tree.selected.clone();
+                    }
+                });
+            });
+        tree.rows = rows;
+        if let Some(project) = chosen {
+            self.stats.clear();
+            self.open_remote_project(project, ctx);
+        } else if close {
+            self.stats.clear();
+        } else {
+            self.remote_tree = Some(tree);
+        }
+    }
+
+    /// Asks the statistics thread for the selected project's statistics, unless
+    /// they are known or a request is still running (then the next frame asks).
+    fn request_stats(&mut self, directory: Option<&Path>) {
+        let Some(directory) = directory else { return };
+        if self.stats.contains_key(directory) || self.stats_loading.is_some() {
+            return;
+        }
+        if let Some(tx) = &self.stats_requests {
+            if tx
+                .try_send((directory.to_path_buf(), self.user.clone()))
+                .is_ok()
+            {
+                self.stats_loading = Some(directory.to_path_buf());
+            }
+        }
+    }
+
+    /// Syncs a project picked in Remote Open and opens it as the new target.
+    fn open_remote_project(&mut self, project: remote::Project, ctx: &egui::Context) {
+        let Some(root) = &self.cache_root else {
+            self.error("No OS cache directory available");
+            return;
+        };
+        let local = root.join(&project.source).join(&project.name);
+        self.start(Action::SyncProject(project, local), ctx);
+    }
+
+    fn visible(&self) -> Vec<usize> {
+        self.dataset
+            .frames
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| self.filter.matches(f) || self.pinned.contains(&f.path))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Applies `filter` to the current decisions: this is the only place, apart
+    /// from loading, where the visible list is recalculated.
+    fn set_filter(&mut self, filter: Filter) {
+        self.filter = filter;
+        self.pinned.clear();
+        self.reconcile_selection();
+    }
+
+    fn reconcile_selection(&mut self) {
+        let visible = self.visible();
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|p| visible.iter().any(|i| self.dataset.frames[*i].path == *p))
+        {
+            return;
+        }
+        let old_index = self
+            .selected
+            .as_ref()
+            .and_then(|p| self.dataset.frames.iter().position(|f| &f.path == p))
+            .unwrap_or(0);
+        let next = visible
+            .iter()
+            .copied()
+            .find(|i| *i >= old_index)
+            .or_else(|| visible.last().copied());
+        self.selected = next.map(|i| self.dataset.frames[i].path.clone());
+    }
+
+    fn decide(&mut self, toggle: bool, direction: i32) {
+        let before = self.visible();
+        let Some(index) = self
+            .selected
+            .as_ref()
+            .and_then(|p| self.dataset.frames.iter().position(|f| &f.path == p))
+        else {
+            return;
+        };
+        let Some(position) = before.iter().position(|i| *i == index) else {
+            return;
+        };
+        let frame = &mut self.dataset.frames[index];
+        if frame.writable {
+            let decision = if toggle {
+                if frame.own == Decision::Discarded {
+                    Decision::Kept
+                } else {
+                    Decision::Discarded
+                }
+            } else if frame.own == Decision::Discarded {
+                Decision::Discarded
+            } else {
+                Decision::Kept
+            };
+            status::set(frame, &mut self.dataset.statuses, decision);
+            self.pinned.insert(frame.path.clone());
+        } else {
+            // Navigation still works; only the decision is refused. The cause was
+            // already reported per file when loading, so only update the status line.
+            self.activity = format!(
+                "Decision not changed: {} has a missing/ambiguous status identity or an unreadable status file.",
+                frame.path.file_name().unwrap_or_default().to_string_lossy()
+            );
+        }
+        if direction != 0 {
+            let target = (position as i32 + direction).clamp(0, before.len() as i32 - 1) as usize;
+            self.selected = Some(self.dataset.frames[before[target]].path.clone());
+        }
+        self.reconcile_selection();
+        self.scroll_to_selected = true;
+    }
+
+    fn keyboard(&mut self, ctx: &egui::Context) {
+        let table = egui::Id::new("review-table-focus");
+        let (tab, pressed) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::Tab),
+                i.pointer.any_pressed() || i.pointer.any_released(),
+            )
+        });
+        if tab {
+            // Tab must be able to leave the table.
+            self.table_focused = false;
+        } else if pressed {
+            // A click elsewhere (toolbar, filters, empty space) returns focus to the table.
+            self.table_focused = true;
+        }
+        if self.busy
+            || self.remote_tree.is_some()
+            || self.delete_plan.is_some()
+            || self.clone_dialog.is_some()
+            || self.folder_dialog
+            || self.close_prompt
+            || self.reload_prompt
+        {
+            return;
+        }
+        // rBlink's own `table_focused` state decides whether review keys apply, not
+        // egui's focus memory: clicking a window, its close button or a toolbar
+        // button can leave egui focus on another widget without the user leaving
+        // the table. (rBlink has no text editors that would need these keys.)
+        if !self.table_focused {
+            return;
+        }
+        if ctx.memory(|memory| memory.focused()) != Some(table) {
+            ctx.memory_mut(|memory| memory.request_focus(table));
+        }
+        // Handle every queued key press in order, so fast key repeats are not collapsed.
+        let mut keys = vec![];
+        ctx.input_mut(|input| {
+            input.events.retain(|event| match event {
+                egui::Event::Key {
+                    key: key @ (Key::X | Key::ArrowUp | Key::ArrowDown),
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !(modifiers.ctrl
+                    || modifiers.alt
+                    || modifiers.command
+                    || modifiers.mac_cmd) =>
+                {
+                    keys.push(*key);
+                    false
+                }
+                _ => true,
+            });
+        });
+        if keys.iter().any(|key| *key != Key::X) {
+            // egui only honours the table's focus-lock filter one frame after focus
+            // is gained; cancel its arrow-key focus navigation explicitly.
+            ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+        }
+        for key in keys {
+            match key {
+                Key::X => self.decide(true, 0),
+                Key::ArrowUp => self.decide(false, -1),
+                _ => self.decide(false, 1),
+            }
+        }
+    }
+
+    fn folder(&mut self, ctx: &egui::Context) {
+        if self.folder_dialog || self.busy {
+            return;
+        }
+        self.folder_dialog = true;
+        let directory = self
+            .config
+            .as_ref()
+            .map(|c| c.last_dir.clone())
+            .or_else(|| self.root.first().cloned());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Open preview or FITS directory");
+            if let Some(path) = directory {
+                dialog = dialog.set_directory(path);
+            }
+            let path = dialog.pick_folder();
+            let _ = tx.send(Event::Folder(path));
+            ctx.request_repaint();
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("rBlink")
+                    .size(21.0)
+                    .strong()
+                    .color(theme::ACCENT),
+            );
+            ui.separator();
+            ui.label(
+                egui::RichText::new("IMAGE REVIEW")
+                    .small()
+                    .color(theme::MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label =
+                    egui::RichText::new(format!("Diagnostics ({})", self.diagnostics.len()));
+                let label = if self.unseen_diagnostics > 0 {
+                    label.color(theme::WARNING).strong()
+                } else {
+                    label
+                };
+                let response = ui.button(label);
+                let response = if self.unseen_diagnostics > 0 {
+                    response.on_hover_text(format!("{} new message(s)", self.unseen_diagnostics))
+                } else {
+                    response
+                };
+                if response.clicked() {
+                    self.show_diagnostics = !self.show_diagnostics;
+                }
+            });
+        });
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !self.busy && !self.folder_dialog,
+                    egui::Button::new("Open..."),
+                )
+                .clicked()
+            {
+                self.folder(ctx);
+            }
+            if ui
+                .add_enabled(
+                    !self.busy && self.config.is_some(),
+                    egui::Button::new("Remote Open..."),
+                )
+                .clicked()
+            {
+                self.remote_open(ctx);
+            }
+            ui.separator();
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Save decisions"))
+                .clicked()
+            {
+                self.start(Action::Save, ctx);
+            }
+            if ui
+                .add_enabled(
+                    !self.busy && !self.root.is_empty(),
+                    egui::Button::new("Reload"),
+                )
+                .clicked()
+            {
+                if self.dataset.statuses.values().any(|s| s.dirty) {
+                    self.reload_prompt = true;
+                } else {
+                    self.start(Action::Reload, ctx);
+                }
+            }
+            ui.separator();
+            if ui
+                .add_enabled(
+                    !self.busy && self.config.is_some(),
+                    egui::Button::new("Sync all"),
+                )
+                .clicked()
+            {
+                self.start(Action::Sync, ctx);
+            }
+            // Sync project acts on the project directory of the selected image, and
+            // only when that directory belongs to the OS cache.
+            let local = self
+                .selected
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf);
+            let project = local
+                .as_deref()
+                .map(|local| project_in_cache(self.cache_root.as_deref(), local));
+            let button = ui.add_enabled(
+                !self.busy && self.config.is_some() && matches!(project, Some(Ok(_))),
+                egui::Button::new("Sync project"),
+            );
+            let button = match &project {
+                Some(Err(error)) => button.on_disabled_hover_text(format!("{error:#}")),
+                None => button.on_disabled_hover_text("Select an image of the project to sync."),
+                Some(Ok(_)) => button,
+            };
+            if button.clicked() {
+                if let (Some(Ok(project)), Some(local)) = (project, local) {
+                    self.start(Action::SyncProject(project, local), ctx);
+                }
+            }
+            ui.separator();
+            let candidates = self.delete_candidates();
+            let reason = if self.dataset.frames.iter().all(|f| f.original.is_none()) {
+                Some(
+                    "Deletion needs the target's FITS originals: open its FITS folder with Open...",
+                )
+            } else if candidates.is_empty() {
+                Some("No frame discarded by you has a FITS original to delete.")
+            } else {
+                None
+            };
+            let delete =
+                ui.add_enabled(!self.busy && reason.is_none(), egui::Button::new("Delete"));
+            let delete = match reason {
+                Some(reason) => delete.on_disabled_hover_text(reason),
+                None => delete.on_hover_text(format!(
+                    "Delete the FITS originals of {} discarded frame(s)",
+                    candidates.len()
+                )),
+            };
+            if delete.clicked() {
+                self.start(Action::PrepareDelete(candidates), ctx);
+            }
+            if self.busy && ui.button("Cancel").clicked() {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+
+    fn filters(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("SHOW").small().color(theme::MUTED));
+            for filter in Filter::ALL {
+                // Clicking the active filter again also refreshes the list.
+                if ui
+                    .selectable_label(self.filter == filter, filter.label())
+                    .clicked()
+                {
+                    self.set_filter(filter);
+                }
+            }
+        });
+    }
+
+    fn table(&mut self, ui: &mut egui::Ui) {
+        let visible = self.visible();
+        let selected = self.selected.clone();
+        let mut clicked = None;
+        // Only the selected row is highlighted; no separate row-hover highlight.
+        ui.visuals_mut().widgets.hovered.bg_fill = Color32::TRANSPARENT;
+        let mut table = TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .auto_shrink([false, false])
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            // Rows are clickable but not focusable, so arrow-key focus navigation
+            // cannot move keyboard focus from the table onto a row cell.
+            .sense(Sense::CLICK)
+            .min_scrolled_height(TABLE_ROW_HEIGHT * MIN_TABLE_ROWS as f32)
+            .max_scroll_height(TABLE_ROW_HEIGHT * MIN_TABLE_ROWS as f32);
+        for index in 0..model::COLUMNS.len() {
+            table = table.column(if index == 0 {
+                Column::initial(130.0).at_least(70.0)
+            } else {
+                Column::initial(100.0).at_least(50.0)
+            });
+        }
+        if self.scroll_to_selected {
+            if let Some(position) = visible
+                .iter()
+                .position(|i| Some(&self.dataset.frames[*i].path) == selected.as_ref())
+            {
+                table = table.scroll_to_row(position, None);
+            }
+            self.scroll_to_selected = false;
+        }
+        table
+            .header(30.0, |mut header| {
+                for key in model::COLUMNS {
+                    header.col(|ui| {
+                        ui.label(egui::RichText::new(key).strong().color(theme::MUTED));
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(
+                    TABLE_ROW_HEIGHT,
+                    visible.len().max(MIN_TABLE_ROWS),
+                    |mut row| {
+                        let Some(&frame_index) = visible.get(row.index()) else {
+                            // Empty placeholder row keeps the layout stable.
+                            for _ in 0..model::COLUMNS.len() {
+                                row.col(|_| {});
+                            }
+                            return;
+                        };
+                        let frame = &self.dataset.frames[frame_index];
+                        row.set_selected(Some(&frame.path) == selected.as_ref());
+                        for column in 0..14 {
+                            row.col(|ui| {
+                                if frame.own == Decision::Discarded {
+                                    ui.painter().rect_filled(
+                                        ui.max_rect(),
+                                        0.0,
+                                        Color32::from_rgba_unmultiplied(210, 30, 30, 85),
+                                    );
+                                } else if frame.others == Decision::Discarded {
+                                    ui.painter().rect_filled(
+                                        ui.max_rect(),
+                                        0.0,
+                                        Color32::from_rgba_unmultiplied(255, 130, 130, 45),
+                                    );
+                                }
+                                let text = frame.column(column);
+                                let text = if column >= 12 {
+                                    let decision = if column == 12 {
+                                        frame.own
+                                    } else {
+                                        frame.others
+                                    };
+                                    egui::RichText::new(text).strong().color(match decision {
+                                        Decision::Kept => Color32::from_rgb(120, 213, 171),
+                                        Decision::Discarded => Color32::from_rgb(255, 158, 158),
+                                        Decision::New => theme::MUTED,
+                                    })
+                                } else {
+                                    egui::RichText::new(text)
+                                };
+                                ui.label(text)
+                                    .on_hover_text(frame.path.display().to_string());
+                            });
+                        }
+                        if row.response().clicked() {
+                            clicked = Some(frame.path.clone());
+                        }
+                    },
+                );
+            });
+        if let Some(path) = clicked {
+            self.selected = Some(path);
+            self.table_focused = true;
+            ui.memory_mut(|memory| memory.request_focus(egui::Id::new("review-table-focus")));
+        }
+        let _ = ui.interact(
+            ui.min_rect(),
+            egui::Id::new("review-table-focus"),
+            Sense::focusable_noninteractive(),
+        );
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                egui::Id::new("review-table-focus"),
+                egui::EventFilter {
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+    }
+
+    /// Frames not discarded by the current user, per filter and exposure time.
+    /// Computed from the current decisions on every repaint, so it follows each
+    /// change immediately and is independent of the table filter.
+    fn statistics(&self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("NOT DISCARDED")
+                .size(STATISTICS_FONT_SIZE)
+                .strong()
+                .color(theme::ACCENT),
+        );
+        let rows = model::overview(&self.dataset.frames);
+        if rows.is_empty() {
+            ui.label(
+                egui::RichText::new("No frames")
+                    .size(STATISTICS_FONT_SIZE)
+                    .color(theme::MUTED),
+            );
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("frame-statistics")
+            .max_height((ui.available_height() - 60.0 - AVAILABILITY_SECTION_HEIGHT).max(40.0))
+            .show(ui, |ui| {
+                statistics_grid(ui, "frame-statistics-grid", &rows);
+            });
+    }
+
+    /// Target and site position of the loaded target: from the first frame
+    /// that has them, preferring `ObjectRA`/`ObjectDEC` over the solved ones.
+    fn target_place(&self) -> Option<sky::Place> {
+        self.dataset.frames.iter().find_map(|frame| {
+            let angle = |keys: &[&str], hours| {
+                keys.iter().find_map(|key| {
+                    frame
+                        .metadata
+                        .get(*key)
+                        .and_then(|value| sky::parse_angle(value, hours))
+                })
+            };
+            Some(sky::Place {
+                ra: angle(&["ObjectRA", "SolvedRA"], true)?,
+                dec: angle(&["ObjectDEC", "SolvedDEC"], false)?,
+                latitude: angle(&["SiteLat"], false)?,
+                longitude: angle(&["SiteLong"], false)?,
+            })
+        })
+    }
+
+    /// Tonight's altitudes, computed once per target and night.
+    fn tonight(&mut self, now: i64) -> Option<&sky::Night> {
+        let Some(place) = self.target_place() else {
+            self.night = None;
+            return None;
+        };
+        let stale = self
+            .night
+            .as_ref()
+            .is_none_or(|(known, night)| *known != place || now >= night.end());
+        if stale {
+            self.night = Some((place, sky::tonight(place, now)));
+        }
+        self.night.as_ref().map(|(_, night)| night)
+    }
+
+    /// "Target availability": tonight's altitude of the target (blue) and the
+    /// Moon (grey) over twilight shading, in estimated site time, with a marker
+    /// for now.
+    fn availability(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("Target availability")
+                .size(STATISTICS_FONT_SIZE)
+                .strong()
+                .color(theme::ACCENT),
+        );
+        let now = unix_now();
+        let Some(night) = self.tonight(now).cloned() else {
+            ui.label(
+                egui::RichText::new("No target or site coordinates in the metadata")
+                    .small()
+                    .color(theme::MUTED),
+            );
+            return;
+        };
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), AVAILABILITY_PLOT_HEIGHT),
+            Sense::hover(),
+        );
+        let plot = Rect::from_min_max(
+            Pos2::new(rect.left() + 24.0, rect.top()),
+            Pos2::new(rect.right() - 2.0, rect.bottom() - 14.0),
+        );
+        let painter = ui.painter_at(rect);
+        let duration = (night.end() - night.start) as f32;
+        let x = |unix: i64| plot.left() + (unix - night.start) as f32 / duration * plot.width();
+        let sample_x = |index: usize| x(night.start + index as i64 * sky::STEP_SECONDS);
+        let y = |altitude: f64| plot.bottom() - altitude as f32 / 90.0 * plot.height();
+        for (index, sun) in night.sun.iter().enumerate().skip(1) {
+            let color = match sky::Light::of_sun_altitude(*sun) {
+                sky::Light::Day => Color32::from_rgb(52, 66, 88),
+                sky::Light::Civil => Color32::from_rgb(40, 51, 70),
+                sky::Light::Nautical => Color32::from_rgb(30, 39, 55),
+                sky::Light::Astronomical => Color32::from_rgb(21, 27, 40),
+                sky::Light::Night => theme::CANVAS,
+            };
+            painter.rect_filled(
+                Rect::from_x_y_ranges(sample_x(index - 1)..=sample_x(index), plot.y_range()),
+                0.0,
+                color,
+            );
+        }
+        let font = egui::FontId::proportional(10.0);
+        for altitude in [30.0, 60.0] {
+            painter.line_segment(
+                [
+                    Pos2::new(plot.left(), y(altitude)),
+                    Pos2::new(plot.right(), y(altitude)),
+                ],
+                egui::Stroke::new(1.0_f32, theme::BORDER),
+            );
+            painter.text(
+                Pos2::new(plot.left() - 3.0, y(altitude)),
+                egui::Align2::RIGHT_CENTER,
+                format!("{altitude}°"),
+                font.clone(),
+                theme::MUTED,
+            );
+        }
+        let curve = |altitudes: &[f64], stroke: egui::Stroke| {
+            let clipped = painter.with_clip_rect(plot);
+            for (index, pair) in altitudes.windows(2).enumerate() {
+                if pair[0] > 0.0 || pair[1] > 0.0 {
+                    clipped.line_segment(
+                        [
+                            Pos2::new(sample_x(index), y(pair[0])),
+                            Pos2::new(sample_x(index + 1), y(pair[1])),
+                        ],
+                        stroke,
+                    );
+                }
+            }
+        };
+        curve(&night.moon, egui::Stroke::new(1.0_f32, theme::MUTED));
+        curve(&night.target, egui::Stroke::new(2.0_f32, theme::ACCENT));
+        if (night.start..night.end()).contains(&now) {
+            painter.line_segment(
+                [
+                    Pos2::new(x(now), plot.top()),
+                    Pos2::new(x(now), plot.bottom()),
+                ],
+                egui::Stroke::new(1.0_f32, theme::WARNING),
+            );
+        }
+        painter.rect_stroke(
+            plot,
+            0.0,
+            egui::Stroke::new(1.0_f32, theme::BORDER),
+            egui::StrokeKind::Inside,
+        );
+        for hours in (0..=24).step_by(6) {
+            let unix = night.start + hours * 3600;
+            painter.text(
+                Pos2::new(x(unix), plot.bottom() + 2.0),
+                egui::Align2::CENTER_TOP,
+                format!("{:02}", night.site_hour(unix)),
+                font.clone(),
+                theme::MUTED,
+            );
+        }
+        // Highest altitude while the Sun is down.
+        let highest = night
+            .target
+            .iter()
+            .zip(&night.sun)
+            .enumerate()
+            .filter(|(_, (_, sun))| sky::Light::of_sun_altitude(**sun) != sky::Light::Day)
+            .max_by(|a, b| a.1 .0.total_cmp(b.1 .0));
+        let summary = match highest {
+            Some((index, (altitude, _))) if *altitude > 0.0 => {
+                let unix = night.start + index as i64 * sky::STEP_SECONDS;
+                let minutes =
+                    (unix + i64::from(night.utc_offset_hours) * 3600).rem_euclid(3600) / 60;
+                format!(
+                    "Highest after sunset: {altitude:.0}° at {:02}:{minutes:02}",
+                    night.site_hour(unix)
+                )
+            }
+            _ => "Below the horizon after sunset".into(),
+        };
+        ui.label(egui::RichText::new(summary).small());
+        ui.label(
+            egui::RichText::new(format!(
+                "Site time UTC{:+} (estimated from longitude)",
+                night.utc_offset_hours
+            ))
+            .small()
+            .color(theme::MUTED),
+        );
+        // Move the "now" marker and roll over to the next night.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(60));
+    }
+
+    /// Red behind the selected image when the current user discarded it.
+    fn canvas_fill(&self) -> Color32 {
+        let discarded = self.selected.as_ref().is_some_and(|path| {
+            self.dataset
+                .frames
+                .iter()
+                .any(|frame| &frame.path == path && frame.own == Decision::Discarded)
+        });
+        if discarded {
+            theme::DISCARDED_CANVAS
+        } else {
+            theme::CANVAS
+        }
+    }
+
+    fn preview(&mut self, ui: &mut egui::Ui) {
+        let Some(path) = self.selected.clone() else {
+            ui.centered_and_justified(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space((ui.available_height() * 0.35).max(0.0));
+                    ui.label(egui::RichText::new("Your next clear night, in focus.").size(24.0));
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new("Open a preview or FITS directory to begin reviewing.")
+                            .color(theme::MUTED),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Select a frame  /  Up & Down to review  /  X to discard",
+                        )
+                        .small()
+                        .color(theme::MUTED),
+                    );
+                });
+            });
+            return;
+        };
+        // While the selected image decodes, keep showing the previous one to avoid flicker.
+        let failed = self.failed_image.as_ref() == Some(&path);
+        let found = self
+            .textures
+            .iter()
+            .position(|t| t.path == path)
+            .or_else(|| {
+                if failed {
+                    return None;
+                }
+                let shown = self.shown.as_ref()?;
+                self.textures.iter().position(|t| &t.path == shown)
+            });
+        if let Some(index) = found {
+            let Some(texture) = self.textures.remove(index) else {
+                return;
+            };
+            self.shown = Some(texture.path.clone());
+            let available = ui.available_size();
+            let (rect, response) = ui.allocate_exact_size(available, Sense::click());
+            let dimensions = texture.size;
+            let view = preview_viewport(rect, self.one_to_one);
+            let (image_rect, focus) = image_rect(view, dimensions, self.one_to_one, self.focus);
+            self.focus = focus;
+            for (bounds, handle) in &texture.tiles {
+                let tile_rect = Rect::from_min_max(
+                    image_rect.min + bounds.min.to_vec2() * image_rect.size(),
+                    image_rect.min + bounds.max.to_vec2() * image_rect.size(),
+                );
+                ui.painter().with_clip_rect(view).image(
+                    handle.id(),
+                    tile_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            if response.clicked() {
+                if let Some(position) = response
+                    .interact_pointer_pos()
+                    .filter(|p| view.contains(*p) && image_rect.contains(*p))
+                {
+                    if !self.one_to_one {
+                        let pixel = (position - image_rect.min) / image_rect.size() * dimensions;
+                        self.focus = Some([pixel.x, pixel.y]);
+                    }
+                    self.one_to_one = !self.one_to_one;
+                    self.table_focused = true;
+                    ui.memory_mut(|memory| {
+                        memory.request_focus(egui::Id::new("review-table-focus"))
+                    });
+                }
+            }
+            let current = texture.path == path;
+            self.textures.push_back(texture);
+            if !current {
+                self.request_decode(&path);
+            }
+        } else {
+            ui.centered_and_justified(|ui| {
+                ui.label(if self.failed_image.as_ref() == Some(&path) {
+                    "Cannot decode preview; see diagnostics"
+                } else {
+                    "Loading preview..."
+                });
+            });
+            self.request_decode(&path);
+        }
+    }
+
+    fn request_decode(&mut self, path: &Path) {
+        if self.decoding.is_none() && self.failed_image.as_deref() != Some(path) {
+            let orientation = self
+                .dataset
+                .frames
+                .iter()
+                .find(|frame| frame.path == path)
+                .map(|frame| frame.orientation())
+                .unwrap_or_default();
+            if let Some(tx) = &self.image_requests {
+                if tx.try_send((path.to_path_buf(), orientation)).is_ok() {
+                    self.decoding = Some(path.to_path_buf());
+                }
+            }
+        }
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.reload_prompt {
+            egui::Window::new("Discard unsaved decisions?")
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(
+                        "Reloading replaces unsaved decisions with the current files on disk.",
+                    );
+                    if ui.button("Discard unsaved decisions and reload").clicked() {
+                        self.reload_prompt = false;
+                        self.start(Action::Reload, ctx);
+                    }
+                    if ui.button("Keep working").clicked() {
+                        self.reload_prompt = false;
+                    }
+                });
+        }
+        if self.show_diagnostics {
+            self.unseen_diagnostics = 0;
+            egui::Window::new("Diagnostics")
+                .open(&mut self.show_diagnostics)
+                .default_width(650.0)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(400.0)
+                        .show(ui, |ui| {
+                            for message in &self.diagnostics {
+                                ui.label(message);
+                                ui.separator();
+                            }
+                        });
+                });
+        }
+        self.clone_dialog_ui(ctx);
+        self.remote_tree_ui(ctx);
+        self.delete_dialog_ui(ctx);
+        if let Some(progress) = self.progress_dialog.clone() {
+            egui::Modal::new(egui::Id::new("progress-dialog")).show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(egui::RichText::new(&progress.title).strong().size(16.0));
+                ui.add_space(6.0);
+                let counter = match progress.total {
+                    Some(total) if total > 0 => {
+                        format!("  ({} of {total})", (progress.done + 1).min(total))
+                    }
+                    _ => String::new(),
+                };
+                ui.label(
+                    egui::RichText::new(format!("{}{counter}", progress.phase)).color(theme::MUTED),
+                );
+                ui.add(
+                    egui::Label::new(if progress.file.is_empty() {
+                        "\u{a0}".to_string()
+                    } else {
+                        progress.file.clone()
+                    })
+                    .truncate(),
+                )
+                .on_hover_text(&progress.file);
+                ui.add_space(4.0);
+                let bar = match progress.fraction {
+                    Some(fraction) => egui::ProgressBar::new(fraction).show_percentage(),
+                    None => egui::ProgressBar::new(0.0).animate(true),
+                };
+                ui.add(bar);
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() {
+                        self.cancel.store(true, Ordering::Relaxed);
+                    }
+                });
+            });
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        if self.close_prompt {
+            egui::Window::new("Operation in progress").collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.label("Cancel the current operation before closing. Unsaved decisions will be retained.");
+                if ui.button("Cancel operation").clicked() { self.cancel.store(true,Ordering::Relaxed); self.close_prompt = false; }
+                if ui.button("Keep working").clicked() { self.close_prompt = false; }
+            });
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.show(ctx);
+    }
+}
+
+impl App {
+    fn show(&mut self, ctx: &egui::Context) {
+        self.events(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.busy {
+                // The open-progress dialog has its own Cancel button.
+                self.close_prompt = self.progress_dialog.is_none() && self.clone_dialog.is_none();
+            } else {
+                self.start(Action::Close, ctx);
+            }
+        }
+        self.keyboard(ctx);
+        egui::TopBottomPanel::top("toolbar")
+            .frame(egui::Frame::new().fill(theme::SURFACE).inner_margin(12.0))
+            .show(ctx, |ui| self.toolbar(ui, ctx));
+        egui::TopBottomPanel::bottom("status")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BACKGROUND)
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if self.busy {
+                        ui.spinner();
+                    }
+                    ui.label(
+                        egui::RichText::new(&self.activity)
+                            .small()
+                            .color(theme::MUTED),
+                    );
+                });
+            });
+        egui::TopBottomPanel::bottom("table")
+            .resizable(false)
+            .frame(theme::dark_panel())
+            .show(ctx, |ui| {
+                ui.visuals_mut().faint_bg_color = theme::STRIPE;
+                egui::ScrollArea::horizontal()
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        self.table(ui);
+                    });
+                ui.separator();
+                self.filters(ui);
+            });
+        egui::SidePanel::right("frames-info")
+            .resizable(false)
+            .exact_width(INFO_PANEL_WIDTH)
+            .frame(theme::dark_panel())
+            .show(ctx, |ui| {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("FRAMES")
+                        .small()
+                        .strong()
+                        .color(theme::ACCENT),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} visible / {} total",
+                        self.visible().len(),
+                        self.dataset.frames.len()
+                    ))
+                    .small()
+                    .color(theme::MUTED),
+                );
+                if self.dataset.statuses.values().any(|status| status.dirty) {
+                    ui.label(
+                        egui::RichText::new("Unsaved decisions")
+                            .small()
+                            .color(theme::WARNING),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                self.statistics(ui);
+                ui.separator();
+                self.availability(ui);
+                ui.separator();
+                for hint in ["Up / Down  Review", "X  Keep / discard"] {
+                    ui.label(egui::RichText::new(hint).small().color(theme::MUTED));
+                }
+            });
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(self.canvas_fill())
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 0,
+                        bottom: 0,
+                    }),
+            )
+            .show(ctx, |ui| {
+                self.preview(ui);
+            });
+        self.dialogs(ctx);
+        if self.busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.image_requests.take();
+        self.stats_cancel.store(true, Ordering::Relaxed);
+        self.stats_requests.take();
+        // Drop queued image results before waiting, so a full channel cannot block shutdown.
+        let (_, empty) = mpsc::sync_channel(1);
+        self.events = empty;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(worker) = self.image_worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(worker) = self.stats_worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// The statistics area below Remote Open's tree: a fixed-height block with room
+/// for the table header, eight filter rows, Total and Integration; longer tables
+/// scroll.
+fn project_statistics(
+    ui: &mut egui::Ui,
+    project: Option<&remote::Project>,
+    stats: Option<&std::result::Result<ProjectStats, String>>,
+) {
+    let line = ui
+        .fonts_mut(|fonts| fonts.row_height(&egui::FontId::proportional(STATISTICS_FONT_SIZE)))
+        + 2.0;
+    // Heading, one note line, then the table: header + 8 filter rows + Total +
+    // Integration. The block has this height whatever it shows, so the tree and
+    // the buttons never move.
+    let height = line * (PROJECT_STATISTICS_ROWS + 5) as f32 + 2.0 * ui.spacing().item_spacing.y;
+    let size = Vec2::new(ui.available_width(), height);
+    ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.set_min_size(size);
+        let text = |text: &str, color| {
+            egui::RichText::new(text)
+                .size(STATISTICS_FONT_SIZE)
+                .color(color)
+        };
+        let heading = match project {
+            Some(project) => format!("{} / {}", project.source, project.name),
+            None => "NOT DISCARDED".into(),
+        };
+        ui.label(text(&heading, theme::ACCENT).strong());
+        let table = |ui: &mut egui::Ui, content: &mut dyn FnMut(&mut egui::Ui)| {
+            egui::ScrollArea::vertical()
+                .id_salt("project-statistics")
+                .max_height(ui.available_height())
+                .auto_shrink([false, false])
+                .show(ui, |ui| content(ui));
+        };
+        match (project, stats) {
+            (None, _) => {
+                ui.label(text("Select a project to see its statistics", theme::MUTED));
+            }
+            (Some(_), None) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(text("Loading statistics...", theme::MUTED));
+                });
+            }
+            (Some(_), Some(Err(error))) => {
+                ui.label(text("Cannot read this project", theme::WARNING));
+                table(ui, &mut |ui| {
+                    ui.label(text(error, theme::WARNING));
+                });
+            }
+            (Some(_), Some(Ok(stats))) => {
+                let color = if stats.new > 0 {
+                    Color32::WHITE
+                } else {
+                    theme::MUTED
+                };
+                ui.label(text(
+                    &format!("{} new (without your decision)", stats.new),
+                    color,
+                ));
+                table(ui, &mut |ui| {
+                    for problem in &stats.problems {
+                        ui.label(text(problem, theme::WARNING));
+                    }
+                    if stats.rows.is_empty() {
+                        ui.label(text("No frames", theme::MUTED));
+                    } else {
+                        statistics_grid(ui, "project-statistics-grid", &stats.rows);
+                    }
+                });
+            }
+        }
+    });
+}
+
+/// The Filter / Duration / Frames table with its Total and Integration rows,
+/// as shown in the info panel and in Remote Open's project tree.
+fn statistics_grid(ui: &mut egui::Ui, id: &str, rows: &[model::OverviewRow]) {
+    egui::Grid::new(id)
+        .num_columns(3)
+        .spacing([12.0, 2.0])
+        .striped(true)
+        .show(ui, |ui| {
+            for header in ["Filter", "Duration", "Frames"] {
+                ui.label(
+                    egui::RichText::new(header)
+                        .size(STATISTICS_FONT_SIZE)
+                        .color(theme::MUTED),
+                );
+            }
+            ui.end_row();
+            for row in rows {
+                // Filter, duration and count share one style: white, strong.
+                let value = |text: String| {
+                    egui::RichText::new(text)
+                        .size(STATISTICS_FONT_SIZE)
+                        .strong()
+                        .color(Color32::WHITE)
+                };
+                ui.label(value(row.filter.clone()));
+                ui.label(value(row.duration_text()));
+                ui.label(value(row.count.to_string()));
+                ui.end_row();
+            }
+            ui.label(
+                egui::RichText::new("Total")
+                    .size(STATISTICS_FONT_SIZE)
+                    .color(theme::MUTED),
+            );
+            ui.label("");
+            ui.label(
+                egui::RichText::new(rows.iter().map(|row| row.count).sum::<usize>().to_string())
+                    .size(STATISTICS_FONT_SIZE)
+                    .strong()
+                    .color(Color32::WHITE),
+            );
+            ui.end_row();
+            // Exposure time of the not-discarded frames, all filters together.
+            ui.label(
+                egui::RichText::new("Integration")
+                    .size(STATISTICS_FONT_SIZE)
+                    .color(theme::MUTED),
+            );
+            ui.label("");
+            ui.label(
+                egui::RichText::new(model::hours_minutes(model::integration_seconds(rows)))
+                    .size(STATISTICS_FONT_SIZE)
+                    .strong()
+                    .color(Color32::WHITE),
+            );
+            ui.end_row();
+        });
+}
+
+/// Filter preset for a newly loaded target: New while some previews have no
+/// own decision yet, otherwise Not discarded.
+fn preset_filter(frames: &[model::Frame]) -> Filter {
+    if frames.iter().any(|frame| frame.own == Decision::New) {
+        Filter::New
+    } else {
+        Filter::NotDiscarded
+    }
+}
+
+/// One clickable row of the Remote Open tree: the project name on the left,
+/// its unprocessed count on the right, the whole row width clickable. egui's
+/// default fonts have no bold face, so `bold` text is drawn twice, offset by
+/// a fraction of a pixel.
+fn project_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    count: &str,
+    bold: bool,
+    selected: bool,
+) -> egui::Response {
+    let height = ui.spacing().interact_size.y.max(22.0);
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+    let visuals = ui.visuals();
+    if selected {
+        ui.painter()
+            .rect_filled(rect, 3.0, visuals.selection.bg_fill);
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 3.0, visuals.widgets.hovered.weak_bg_fill);
+    }
+    let font = egui::FontId::proportional(13.0);
+    let color = if bold {
+        Color32::WHITE
+    } else {
+        theme::DONE_TEXT
+    };
+    let offsets: &[f32] = if bold { &[0.0, 0.6] } else { &[0.0] };
+    for dx in offsets {
+        ui.painter().text(
+            Pos2::new(rect.left() + 6.0 + dx, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            name,
+            font.clone(),
+            color,
+        );
+        ui.painter().text(
+            Pos2::new(rect.right() - 6.0 + dx, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            count,
+            font.clone(),
+            color,
+        );
+    }
+    response
+}
+
+/// Per filter and duration, the FITS originals that remain once `plan` is
+/// deleted: frames with a linked original that is not in the plan, whatever
+/// their decision. Groups that lose all their files are listed with 0.
+fn remaining_after_delete(frames: &[model::Frame], plan: &DeletePlan) -> Vec<model::OverviewRow> {
+    let linked: Vec<model::Frame> = frames
+        .iter()
+        .filter(|frame| frame.original.is_some())
+        .cloned()
+        .collect();
+    model::overview_by(&linked, |frame| {
+        !plan
+            .files
+            .iter()
+            .any(|file| Some(&file.original) == frame.original.as_ref())
+    })
+}
+
+/// Size of `path` if it is a regular file (not a directory or symbolic link).
+fn regular_file_size(path: &Path) -> Result<u64> {
+    let metadata =
+        std::fs::symlink_metadata(path).with_context(|| format!("checking {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.is_file(),
+        "{} is not a regular file",
+        path.display()
+    );
+    Ok(metadata.len())
+}
+
+/// Current time in Unix seconds (0 if the clock is before 1970).
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// The datasource and project of `path`, which must be a project directory of
+/// the OS cache: exactly `<cache_root>/<datasource>/<project>`. Sync project never
+/// touches directories opened from elsewhere (for example `test/`).
+fn project_in_cache(cache_root: Option<&Path>, path: &Path) -> Result<remote::Project> {
+    let cache_root = cache_root.context("no OS cache directory")?;
+    anyhow::ensure!(
+        path.parent().and_then(Path::parent) == Some(cache_root),
+        "Sync project only works on project directories of the OS cache ({}); {} is not one. \
+         Open the project from the cache or use Remote Open.",
+        cache_root.display(),
+        path.display()
+    );
+    project_from_path(path)
+}
+
+fn project_from_path(path: &Path) -> Result<remote::Project> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("project name is not UTF-8")?;
+    let source = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .context("project has no datasource directory")?;
+    config::validate_component(name)?;
+    config::validate_component(source)?;
+    Ok(remote::Project {
+        name: name.into(),
+        source: source.into(),
+    })
+}
+
+/// Horizontal space kept free on each side of a 1:1 preview, so the canvas
+/// color (red for discarded images) stays visible.
+const ONE_TO_ONE_SIDE_MARGIN: f32 = 50.0;
+
+/// The area a preview is drawn and clipped in: the whole canvas in fit mode,
+/// minus [`ONE_TO_ONE_SIDE_MARGIN`] left and right in 1:1 mode.
+fn preview_viewport(canvas: Rect, one_to_one: bool) -> Rect {
+    if one_to_one {
+        let margin = ONE_TO_ONE_SIDE_MARGIN.min(canvas.width() / 4.0);
+        canvas.shrink2(Vec2::new(margin, 0.0))
+    } else {
+        canvas
+    }
+}
+
+fn image_rect(
+    viewport: Rect,
+    pixels: Vec2,
+    one_to_one: bool,
+    focus: Option<[f32; 2]>,
+) -> (Rect, Option<[f32; 2]>) {
+    if !one_to_one {
+        let scale = (viewport.width() / pixels.x).min(viewport.height() / pixels.y);
+        return (
+            Rect::from_center_size(viewport.center(), pixels * scale),
+            focus,
+        );
+    }
+    let mut focal = focus.map(|p| Vec2::new(p[0], p[1])).unwrap_or(pixels / 2.0);
+    let half = viewport.size() / 2.0;
+    for (f, size, extent) in [
+        (&mut focal.x, pixels.x, half.x),
+        (&mut focal.y, pixels.y, half.y),
+    ] {
+        *f = if extent * 2.0 >= size {
+            size / 2.0
+        } else {
+            f.clamp(extent, size - extent)
+        };
+    }
+    let min = viewport.center() - focal;
+    (Rect::from_min_size(min, pixels), Some([focal.x, focal.y]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// createImageCache used by the tests (see AGENTS.md).
+    const TEST_CREATE_IMAGE_CACHE: &str =
+        "/Users/ring/devel/createImageCache/target/debug/createImageCache";
+
+    fn test_options(directory: Option<PathBuf>) -> Options {
+        Options {
+            directory,
+            create_image_cache: Some(PathBuf::from(TEST_CREATE_IMAGE_CACHE)),
+        }
+    }
+
+    #[test]
+    fn dark_workspace_keeps_actions_visible() {
+        for size in [Vec2::new(900.0, 700.0), Vec2::new(1280.0, 900.0)] {
+            let ctx = egui::Context::default();
+            let mut app = App::new(&ctx, test_options(None));
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/speedy/Abell 85");
+            app.dataset = cache::load(&root, None, &AtomicBool::new(false)).unwrap();
+            app.selected = Some(app.dataset.frames[0].path.clone());
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let mut output = None;
+            for _ in 0..3 {
+                output = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| app.show(ctx),
+                ));
+            }
+            assert_eq!(ctx.style().visuals.panel_fill, theme::SURFACE);
+            let output = output.unwrap();
+            for label in [
+                "Open...",
+                "Remote Open...",
+                "Save decisions",
+                "Reload",
+                "Sync all",
+                "Sync project",
+                "Delete",
+                "SHOW",
+                "FRAMES",
+            ] {
+                let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) if text.galley.job.text == label => Some(text),
+                    _ => None,
+                });
+                let text = text.unwrap_or_else(|| panic!("missing {label} at {size:?}"));
+                assert!(
+                    screen.contains_rect(text.galley.rect.translate(text.pos.to_vec2())),
+                    "{label} is outside the viewport at {size:?}: {:?}",
+                    text.galley.rect.translate(text.pos.to_vec2())
+                );
+            }
+            let label_y = |label| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::epaint::Shape::Text(text) if text.galley.job.text == label => {
+                            Some(text.pos.y)
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert!(label_y("FRAMES") < label_y("SHOW"));
+        }
+    }
+
+    #[test]
+    fn progress_dialog_shows_current_file_and_progress() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0));
+        let texts = |app: &mut App, dialog: ProgressDialog| -> Vec<String> {
+            app.busy = true;
+            app.progress_dialog = Some(dialog);
+            let mut output = None;
+            for _ in 0..2 {
+                output = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| app.show(ctx),
+                ));
+            }
+            output
+                .unwrap()
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let expect = |texts: &[String], expected: &[&str]| {
+            for expected in expected {
+                assert!(
+                    texts.iter().any(|t| t == expected),
+                    "missing {expected:?} in {texts:?}"
+                );
+            }
+        };
+
+        let open = ProgressDialog {
+            title: "Opening folder".into(),
+            ..ProgressDialog::counted(
+                "Loading previews",
+                Path::new("dir/frame 01.jpg"),
+                2,
+                Some(8),
+            )
+        };
+        let shown = texts(&mut app, open);
+        expect(
+            &shown,
+            &[
+                "Opening folder",
+                "Loading previews  (3 of 8)",
+                "frame 01.jpg",
+                "25%",
+            ],
+        );
+
+        // Sync project, step 3 of 4: the bar covers the whole sync, so two finished
+        // steps plus 75 % of the third make (2 + 0.75) / 4.
+        let stats = process::TransferStats {
+            bytes: 3 * 1024,
+            total_bytes: 4 * 1024,
+            speed: 0.0,
+            active: vec![("Abell 85/night 1.jpg".into(), 40)],
+        };
+        let local = Path::new("cache").join("speedy").join("Abell 85");
+        let sync = ProgressDialog {
+            title: "Syncing speedy / Abell 85".into(),
+            ..ProgressDialog::sync(&remote::SyncProgress {
+                step: 2,
+                target: 0,
+                targets: 1,
+                datasource: None,
+                local: &local,
+                stats: Some(&stats),
+            })
+        };
+        let shown = texts(&mut app, sync);
+        expect(
+            &shown,
+            &[
+                "Syncing speedy / Abell 85",
+                "Step 3 of 4: Downloading missing previews",
+                "Abell 85/night 1.jpg (40%)",
+                // egui truncates: 68.75 % shows as 68 %.
+                "68%",
+            ],
+        );
+        // Sync all names the datasource. Before rclone reports, the bar stands at
+        // the finished share: step 2, second of two datasources = 3 of 8 transfers.
+        let local = Path::new("cache").join("speedy");
+        let all = ProgressDialog {
+            title: "Syncing all datasources".into(),
+            ..ProgressDialog::sync(&remote::SyncProgress {
+                step: 1,
+                target: 1,
+                targets: 2,
+                datasource: Some("speedy"),
+                local: &local,
+                stats: None,
+            })
+        };
+        assert_eq!(all.fraction, Some(3.0 / 8.0));
+        assert_eq!(all.file, "Checking speedy");
+        let shown = texts(&mut app, all);
+        expect(
+            &shown,
+            &[
+                "Syncing all datasources",
+                "Step 2 of 4: Uploading own decisions · speedy (2 of 2)",
+                "37%",
+            ],
+        );
+        let last = ProgressDialog::sync(&remote::SyncProgress {
+            step: 3,
+            target: 1,
+            targets: 2,
+            datasource: Some("vst"),
+            local: &local,
+            stats: Some(&process::TransferStats {
+                bytes: 10,
+                total_bytes: 10,
+                ..Default::default()
+            }),
+        });
+        assert_eq!(last.fraction, Some(1.0));
+        assert_eq!(
+            ProgressDialog::counted("x", Path::new(""), 0, None).fraction,
+            None
+        );
+        assert_eq!(
+            ProgressDialog::counted("x", Path::new(""), 9, Some(8)).fraction,
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn one_to_one_previews_keep_side_margins_for_the_canvas_color() {
+        let canvas = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(800.0, 600.0));
+        assert_eq!(preview_viewport(canvas, false), canvas);
+        let view = preview_viewport(canvas, true);
+        assert_eq!(view.left(), 60.0);
+        assert_eq!(view.right(), 760.0);
+        assert_eq!((view.top(), view.bottom()), (20.0, 620.0));
+        let (image, _) = image_rect(view, Vec2::new(3112.0, 2084.0), true, Some([0.0, 0.0]));
+        // Clamped at the image's left edge, the image starts at the inner viewport.
+        assert_eq!(image.left(), view.left());
+        let narrow = Rect::from_min_size(Pos2::ZERO, Vec2::new(120.0, 100.0));
+        assert_eq!(preview_viewport(narrow, true).width(), 60.0);
+    }
+
+    #[test]
+    fn sync_project_only_accepts_project_directories_of_the_os_cache() {
+        let cache = Path::new("cache-root");
+        let project =
+            project_in_cache(Some(cache), &cache.join("speedy").join("Abell 85")).unwrap();
+        assert_eq!(
+            (project.source.as_str(), project.name.as_str()),
+            ("speedy", "Abell 85")
+        );
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("test");
+        for outside in [
+            fixtures.join("speedy").join("Abell 85"),
+            cache.join("speedy"),
+            cache.join("speedy").join("Abell 85").join("nested"),
+            Path::new("elsewhere").join("speedy").join("Abell 85"),
+        ] {
+            let error = project_in_cache(Some(cache), &outside).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("only works on project directories"),
+                "{outside:?}"
+            );
+        }
+        assert!(project_in_cache(None, &cache.join("speedy").join("Abell 85")).is_err());
+    }
+
+    #[test]
+    fn sync_all_with_nothing_open_keeps_the_empty_state() {
+        if process::executable("rclone").is_err() {
+            eprintln!("rclone not installed; skipping");
+            return;
+        }
+        // A "remote" that is just a temporary directory, holding one project.
+        let remote = tempfile::tempdir().unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/speedy/Abell 85");
+        std::fs::create_dir_all(remote.path().join("Abell 85")).unwrap();
+        for entry in std::fs::read_dir(&fixture).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "jpg") {
+                std::fs::copy(
+                    &path,
+                    remote
+                        .path()
+                        .join("Abell 85")
+                        .join(path.file_name().unwrap()),
+                )
+                .unwrap();
+            }
+        }
+        let cache_root = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        app.user = Some("review-test".into());
+        app.cache_root = Some(cache_root.path().to_path_buf());
+        app.config = Some(Config {
+            datasources: [(
+                "speedy".to_string(),
+                config::Source {
+                    enabled: true,
+                    cache: remote.path().to_str().unwrap().into(),
+                    images: remote.path().to_str().unwrap().into(),
+                },
+            )]
+            .into(),
+            last_dir: PathBuf::new(),
+        });
+        app.start(Action::Sync, &ctx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.busy {
+            assert!(std::time::Instant::now() < deadline, "{}", app.activity);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // The previews were downloaded, but no target was opened.
+        assert!(
+            cache_root
+                .path()
+                .join("speedy/Abell 85")
+                .read_dir()
+                .unwrap()
+                .count()
+                >= 3
+        );
+        assert!(app.root.is_empty(), "{:?}", app.diagnostics);
+        assert!(app.dataset.frames.is_empty());
+        assert_eq!(app.activity, "Sync complete. Open a folder to review.");
+    }
+
+    #[test]
+    fn remote_open_clones_once_counts_previews_and_opens_the_picked_project() {
+        if process::executable("rclone").is_err() {
+            eprintln!("rclone not installed; skipping");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let remote = temp.path().join("remote");
+        for (file, bytes) in [
+            ("speedy/Abell 85/a.jpg", &b"a"[..]),
+            ("speedy/Abell 85/b.jpg", b"b"),
+            ("speedy/Abell 85/c.jpg", b"c"),
+            ("speedy/M 31/d.jpg", b"d"),
+        ] {
+            let path = remote.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let cache_root = temp.path().join("cache");
+        // One decision already made locally for Abell 85; M 31 is fully decided.
+        std::fs::create_dir_all(cache_root.join("speedy/Abell 85")).unwrap();
+        std::fs::write(
+            cache_root.join("speedy/Abell 85/status-review-test.json"),
+            br#"{"x":{"status":"\u2714"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(cache_root.join("speedy/M 31")).unwrap();
+        std::fs::write(
+            cache_root.join("speedy/M 31/status-review-test.json"),
+            br#"{"y":{"status":"\u2718"}}"#,
+        )
+        .unwrap();
+        // A local-only project is not on the remote and not listed.
+        std::fs::create_dir_all(cache_root.join("speedy/Local only")).unwrap();
+        let source = |cache: &Path| config::Source {
+            enabled: true,
+            cache: cache.to_str().unwrap().into(),
+            images: cache.to_str().unwrap().into(),
+        };
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        app.user = Some("review-test".into());
+        app.cache_root = Some(cache_root.clone());
+        app.config = Some(Config {
+            datasources: [
+                ("speedy".to_string(), source(&remote.join("speedy"))),
+                ("broken".to_string(), source(&temp.path().join("nowhere"))),
+                (
+                    "disabled".to_string(),
+                    config::Source {
+                        enabled: false,
+                        ..source(&remote)
+                    },
+                ),
+            ]
+            .into(),
+            last_dir: PathBuf::new(),
+        });
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0));
+        // `run` advances egui's clock by `dt` seconds per frame.
+        let clock = std::cell::Cell::new(0.0);
+        let run = |app: &mut App, events: Vec<egui::Event>, dt: f64| {
+            clock.set(clock.get() + dt);
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    time: Some(clock.get()),
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            )
+        };
+        let wait = |app: &mut App| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while app.busy {
+                assert!(std::time::Instant::now() < deadline, "{}", app.activity);
+                run(app, vec![], 0.01);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        app.remote_open(&ctx);
+        let rows = app.clone_dialog.clone().unwrap();
+        let names: Vec<_> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["broken", "speedy"]);
+        assert!(rows.iter().all(|row| row.state == CloneState::Listing));
+        wait(&mut app);
+        assert!(app.clone_dialog.is_none());
+        let tree = app
+            .remote_tree
+            .clone()
+            .expect("tree opens despite a failed datasource");
+        assert_eq!(tree.sources.len(), 2);
+        assert!(tree.sources[0].projects.is_err());
+        let speedy = tree.sources[1].projects.as_ref().unwrap();
+        let counts: Vec<_> = speedy
+            .iter()
+            .map(|p| (p.name.as_str(), p.unprocessed.clone().unwrap()))
+            .collect();
+        assert_eq!(counts, [("Abell 85", 2), ("M 31", 0)]);
+        assert!(cache_root.join("speedy/Abell 85/c.jpg").is_file());
+        assert_eq!(app.cloned.keys().collect::<Vec<_>>(), ["speedy"]);
+        assert!(app
+            .diagnostics
+            .iter()
+            .any(|d| d.starts_with("Remote Open, broken")));
+
+        // The tree: click selects, OK opens through Sync project.
+        let find = |output: &egui::FullOutput, wanted: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) if text.galley.job.text == wanted => {
+                        Some(text.pos + text.galley.rect.center().to_vec2())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {wanted:?}"))
+        };
+        let click = |pos: Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        let output = run(&mut app, vec![], 1.0);
+        let row = find(&output, "M 31");
+        run(&mut app, click(row), 1.0);
+        let output = run(&mut app, vec![], 1.0);
+        assert_eq!(
+            app.remote_tree.as_ref().unwrap().selected,
+            Some(remote::Project {
+                source: "speedy".into(),
+                name: "M 31".into()
+            })
+        );
+        let ok = find(&output, "OK");
+        run(&mut app, click(ok), 1.0);
+        assert!(app.remote_tree.is_none());
+        assert_eq!(
+            app.progress_dialog.as_ref().map(|d| d.title.as_str()),
+            Some("Syncing speedy / M 31")
+        );
+        wait(&mut app);
+
+        // Second Remote Open: speedy was cloned this session and is skipped; only
+        // the failed datasource is tried again. A double-click opens a project.
+        app.remote_open(&ctx);
+        let rows = app.clone_dialog.clone().unwrap();
+        assert_eq!(rows[0].state, CloneState::Listing);
+        assert_eq!(rows[1].state, CloneState::Skipped);
+        wait(&mut app);
+        let output = run(&mut app, vec![], 1.0);
+        let row = find(&output, "Abell 85");
+        run(&mut app, click(row), 1.0);
+        run(&mut app, click(row), 0.1);
+        assert!(app.remote_tree.is_none());
+        assert_eq!(
+            app.progress_dialog.as_ref().map(|d| d.title.as_str()),
+            Some("Syncing speedy / Abell 85")
+        );
+        wait(&mut app);
+    }
+
+    #[test]
+    fn remote_tree_is_navigated_with_up_down_enter_and_escape() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        app.cache_root = Some(PathBuf::from("no-such-cache"));
+        let project = |name: &str| TreeProject {
+            name: name.into(),
+            unprocessed: Ok(1),
+        };
+        let open = || {
+            Some(RemoteTree {
+                sources: vec![
+                    TreeSource {
+                        name: "speedy".into(),
+                        projects: Ok(vec![project("Abell 85"), project("M 31")]),
+                    },
+                    TreeSource {
+                        name: "broken".into(),
+                        projects: Err("unreachable".into()),
+                    },
+                    TreeSource {
+                        name: "vst".into(),
+                        projects: Ok(vec![project("IC 5070")]),
+                    },
+                ],
+                ..Default::default()
+            })
+        };
+        let press = |app: &mut App, keys: &[Key]| {
+            let events = keys
+                .iter()
+                .map(|key| egui::Event::Key {
+                    key: *key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                })
+                .collect();
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            );
+        };
+        let selected = |app: &App| {
+            app.remote_tree
+                .as_ref()
+                .and_then(|tree| tree.selected.clone())
+                .map(|project| format!("{}/{}", project.source, project.name))
+        };
+        app.remote_tree = open();
+        press(&mut app, &[]);
+        press(&mut app, &[Key::ArrowDown]);
+        assert_eq!(selected(&app).as_deref(), Some("speedy/Abell 85"));
+        // Several presses in one frame all count; the failed datasource has no rows.
+        press(&mut app, &[Key::ArrowDown, Key::ArrowDown]);
+        assert_eq!(selected(&app).as_deref(), Some("vst/IC 5070"));
+        press(&mut app, &[Key::ArrowDown]);
+        assert_eq!(selected(&app).as_deref(), Some("vst/IC 5070"));
+        press(&mut app, &[Key::ArrowUp]);
+        assert_eq!(selected(&app).as_deref(), Some("speedy/M 31"));
+        // Escape closes the tree without opening anything.
+        press(&mut app, &[Key::Escape]);
+        assert!(app.remote_tree.is_none());
+        assert!(!app.busy);
+        // Enter opens the selected project through Sync project.
+        app.remote_tree = open();
+        press(&mut app, &[]);
+        press(&mut app, &[Key::ArrowDown, Key::Enter]);
+        assert!(app.remote_tree.is_none());
+        assert_eq!(
+            app.progress_dialog.as_ref().map(|d| d.title.as_str()),
+            Some("Syncing speedy / Abell 85")
+        );
+    }
+
+    #[test]
+    fn remote_tree_shows_statistics_of_the_selected_project() {
+        let cache_root = tempfile::tempdir().unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("test");
+        for (from, to) in [
+            ("speedy/Abell 85", "speedy/Abell 85"),
+            ("vst/Collinder 69", "vst/Collinder 69"),
+            ("speedy/Abell 85", "speedy/Broken"),
+        ] {
+            let target = cache_root.path().join(to);
+            std::fs::create_dir_all(&target).unwrap();
+            for entry in std::fs::read_dir(fixtures.join(from)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|ext| ext == "jpg") {
+                    std::fs::copy(&path, target.join(path.file_name().unwrap())).unwrap();
+                }
+            }
+        }
+        // Abell 85: one of three 600 s frames discarded.
+        let abell = cache_root.path().join("speedy/Abell 85");
+        let key = cache::load(&abell, None, &AtomicBool::new(false))
+            .unwrap()
+            .frames[0]
+            .key
+            .clone()
+            .unwrap();
+        std::fs::write(
+            abell.join("status-review-test.json"),
+            serde_json::to_vec(&serde_json::json!({ key: {"status": "\u{2718}"} })).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            cache_root
+                .path()
+                .join("speedy/Broken/status-review-test.json"),
+            b"not json",
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        app.user = Some("review-test".into());
+        app.cache_root = Some(cache_root.path().to_path_buf());
+        let project = |name: &str, unprocessed| TreeProject {
+            name: name.into(),
+            unprocessed: Ok(unprocessed),
+        };
+        app.remote_tree = Some(RemoteTree {
+            sources: vec![
+                TreeSource {
+                    name: "speedy".into(),
+                    projects: Ok(vec![project("Abell 85", 99), project("Broken", 1)]),
+                },
+                TreeSource {
+                    name: "vst".into(),
+                    projects: Ok(vec![project("Collinder 69", 5)]),
+                },
+            ],
+            ..Default::default()
+        });
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0));
+        let clock = std::cell::Cell::new(0.0);
+        let render = |app: &mut App, events: Vec<egui::Event>| {
+            clock.set(clock.get() + 1.0);
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    time: Some(clock.get()),
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            );
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) => Some((
+                        text.galley.job.text.clone(),
+                        text.pos + text.galley.rect.center().to_vec2(),
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let at = |texts: &[(String, Pos2)], wanted: &str| {
+            texts
+                .iter()
+                .find(|(text, _)| text == wanted)
+                .map(|(_, pos)| *pos)
+                .unwrap_or_else(|| panic!("missing {wanted:?} in {texts:?}"))
+        };
+        let click = |pos: Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        let wait = |app: &mut App, wanted: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let texts = render(app, vec![]);
+                if texts.iter().any(|(text, _)| text.starts_with(wanted)) {
+                    return texts;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{wanted:?}: {texts:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        render(&mut app, vec![]);
+        let texts = render(&mut app, vec![]);
+        at(&texts, "Select a project to see its statistics");
+        let ok_before = at(&texts, "OK");
+        // Select Collinder 69, then Abell 85 before Collinder's numbers can matter:
+        // only the selected project's statistics are shown.
+        render(&mut app, click(at(&texts, "Collinder 69")));
+        render(&mut app, click(at(&texts, "Abell 85")));
+        let texts = wait(&mut app, "2 new");
+        at(&texts, "speedy / Abell 85");
+        at(&texts, "2 new (without your decision)");
+        at(&texts, "00:20");
+        let total = at(&texts, "Total");
+        assert!(texts
+            .iter()
+            .any(|(text, pos)| text == "2" && (pos.y - total.y).abs() < 2.0));
+        // The exact count replaced the tree's estimate of 99.
+        assert!(!texts.iter().any(|(text, _)| text == "99"));
+        // The tree and the buttons keep their place.
+        assert_eq!(at(&texts, "OK"), ok_before);
+        // A broken status file shows its error in the area.
+        render(&mut app, click(at(&texts, "Broken")));
+        let texts = wait(&mut app, "parsing");
+        at(&texts, "speedy / Broken");
+        assert_eq!(at(&texts, "OK"), ok_before);
+        // Closing the tree forgets the statistics.
+        render(&mut app, click(at(&texts, "Cancel")));
+        assert!(app.remote_tree.is_none());
+        assert!(app.stats.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_removes_only_confirmed_fits_originals_of_a_fits_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test/speedy/Abell 85/ATR2600M_Lacerta FN1506c_Sii_100_600.00_2025-12-07_22-50-44_0.00°C_High Conversion Gain.jpg");
+        let base = serde_json::Value::Object(cache::metadata(&fixture).unwrap());
+        let lights = tempfile::tempdir().unwrap();
+        let cache_root = tempfile::tempdir().unwrap();
+        let project = cache_root.path().join("speedy").join("Abell 85");
+        // Three FITS frames with complete previews; distinct exposure times give
+        // distinct status keys.
+        for (index, name) in ["one", "two", "three"].iter().enumerate() {
+            std::fs::write(
+                lights.path().join(format!("{name}.fits")),
+                vec![7u8; 100 + index],
+            )
+            .unwrap();
+            let mut metadata = base.clone();
+            metadata["Alias"] = "speedy".into();
+            metadata["ExposureStart"] = format!("2025-12-07 22:5{index}:00").into();
+            retagged_fixture(&fixture, &project.join(format!("{name}.jpg")), &metadata);
+        }
+        let tools = tempfile::tempdir().unwrap();
+        let program = tools.path().join("createImageCache");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\n[ \"$3\" = --detect-alias-object ] && echo 'speedy/Abell 85'\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            &ctx,
+            Options {
+                directory: None,
+                create_image_cache: Some(program),
+            },
+        );
+        app.user = Some("review-test".into());
+        app.config = None;
+        app.cache_root = Some(cache_root.path().to_path_buf());
+        let wait = |app: &mut App| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while app.busy {
+                assert!(std::time::Instant::now() < deadline, "{}", app.activity);
+                let _ = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        open_and_wait(&mut app, &ctx, lights.path());
+        assert_eq!(app.dataset.frames.len(), 3);
+        for frame in &app.dataset.frames {
+            let stem = frame.path.file_stem().unwrap().to_owned();
+            assert_eq!(
+                frame
+                    .original
+                    .as_deref()
+                    .map(|p| p.file_stem().unwrap().to_owned()),
+                Some(stem)
+            );
+        }
+        // Nothing discarded yet: nothing to delete.
+        assert!(app.delete_candidates().is_empty());
+        // Discard "one" and "two"; Reload keeps the links.
+        let index = |app: &App, name: &str| {
+            app.dataset
+                .frames
+                .iter()
+                .position(|f| f.path.file_stem().unwrap() == name)
+                .unwrap()
+        };
+        for name in ["one", "two"] {
+            let i = index(&app, name);
+            app.selected = Some(app.dataset.frames[i].path.clone());
+            app.decide(true, 0);
+        }
+        app.start(Action::Save, &ctx);
+        wait(&mut app);
+        app.start(Action::Reload, &ctx);
+        wait(&mut app);
+        assert_eq!(app.delete_candidates().len(), 2);
+        // "two" turned into a symbolic link: it is never deleted.
+        let two = lights.path().join("two.fits");
+        let elsewhere = tools.path().join("elsewhere.fits");
+        std::fs::rename(&two, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &two).unwrap();
+        app.start(Action::PrepareDelete(app.delete_candidates()), &ctx);
+        wait(&mut app);
+        let plan = app.delete_plan.clone().expect("confirmation");
+        assert_eq!(plan.files.len(), 1);
+        assert_eq!(plan.files[0].original, lights.path().join("one.fits"));
+        assert_eq!(plan.files[0].size, 100);
+        assert_eq!(plan.problems.len(), 1);
+        // What stays: "two" (skipped symlink) and "three" (kept); all three
+        // fixture copies are Sii 600 s, so one group of 2 files, 20 minutes.
+        let remaining = remaining_after_delete(&app.dataset.frames, &plan);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].count, 2);
+        assert_eq!(
+            model::hours_minutes(model::integration_seconds(&remaining)),
+            "00:20"
+        );
+        // Confirm through the dialog's button.
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0));
+        let render = |app: &mut App, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            )
+        };
+        render(&mut app, vec![]);
+        let output = render(&mut app, vec![]);
+        assert!(
+            output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::epaint::Shape::Text(text) if text.galley.job.text == "REMAINING AFTER DELETION"))
+        );
+        let button = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.job.text == "Delete 1 files" => {
+                    Some(text.pos + text.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .expect("delete button");
+        render(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(button),
+                egui::Event::PointerButton {
+                    pos: button,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                egui::Event::PointerButton {
+                    pos: button,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        wait(&mut app);
+        assert!(!lights.path().join("one.fits").exists());
+        assert!(elsewhere.exists() && two.exists());
+        assert!(lights.path().join("three.fits").exists());
+        // Previews and decisions are kept; the deleted frame has no original any more.
+        assert!(project.join("one.jpg").exists());
+        let one = index(&app, "one");
+        assert_eq!(app.dataset.frames[one].own, Decision::Discarded);
+        assert_eq!(app.dataset.frames[one].original, None);
+        let saved = std::fs::read_to_string(project.join("status-review-test.json")).unwrap();
+        assert_eq!(saved.matches('\u{2718}').count(), 2);
+
+        // A target opened from the cache, not its FITS folder, has no originals.
+        open_and_wait(&mut app, &ctx, &project);
+        assert!(app.dataset.frames.iter().all(|f| f.original.is_none()));
+        assert!(app.delete_candidates().is_empty());
+    }
+
+    #[test]
+    fn sync_project_is_refused_for_the_supplied_test_tree() {
+        // Even with a configuration, a project opened from test/ is never synced.
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        let cache_root = tempfile::tempdir().unwrap();
+        app.cache_root = Some(cache_root.path().to_path_buf());
+        app.config = Some(Config {
+            datasources: Default::default(),
+            last_dir: PathBuf::new(),
+        });
+        let local = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/speedy/Abell 85");
+        app.start(
+            Action::SyncProject(project_from_path(&local).unwrap(), local.clone()),
+            &ctx,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.busy {
+            assert!(std::time::Instant::now() < deadline, "{}", app.activity);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            app.diagnostics
+                .iter()
+                .any(|d| d.contains("only works on project directories")),
+            "{:?}",
+            app.diagnostics
+        );
+    }
+
+    #[test]
+    fn logical_point_zoom_and_clamping() {
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
+        let pixels = Vec2::new(2400.0, 1600.0);
+        let (fit, _) = image_rect(viewport, pixels, false, None);
+        assert_eq!(fit.width(), 400.0);
+        let (zoom, focus) = image_rect(viewport, pixels, true, Some([0.0, 1600.0]));
+        assert_eq!(zoom.size(), pixels);
+        assert_eq!(focus, Some([200.0, 1450.0]));
+        assert_eq!(zoom.left(), 0.0);
+        assert_eq!(zoom.bottom(), 300.0);
+    }
+
+    #[test]
+    fn logical_point_zoom_centers_focus_and_small_images() {
+        let viewport = Rect::from_min_size(Pos2::new(50.0, 100.0), Vec2::new(400.0, 300.0));
+        let pixels = Vec2::new(2400.0, 1600.0);
+        let (zoom, focus) = image_rect(viewport, pixels, true, Some([900.0, 600.0]));
+        assert_eq!(zoom.min + Vec2::new(900.0, 600.0), viewport.center());
+        assert_eq!(focus, Some([900.0, 600.0]));
+
+        let small = Vec2::new(200.0, 100.0);
+        let (zoom, focus) = image_rect(viewport, small, true, Some([0.0, 100.0]));
+        assert_eq!(zoom.size(), small);
+        assert_eq!(zoom.center(), viewport.center());
+        assert_eq!(focus, Some([100.0, 50.0]));
+    }
+
+    #[test]
+    fn headless_gui_loads_supplied_previews_and_decodes_selection() {
+        let ctx = egui::Context::default();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("test");
+        let mut app = App::new(&ctx, test_options(Some(root)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.busy || app.textures.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "{}", app.activity);
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // The whole fixture root holds three objects; only the first one loads.
+        assert_eq!(app.dataset.frames.len(), 5);
+        // The filter preset depends on this user's status file in test/.
+        let new = app
+            .dataset
+            .frames
+            .iter()
+            .filter(|f| f.own == Decision::New)
+            .count();
+        assert_eq!(app.filter, preset_filter(&app.dataset.frames));
+        assert_eq!(app.visible().len(), if new > 0 { new } else { 5 });
+        assert!(app
+            .dataset
+            .frames
+            .iter()
+            .all(|frame| frame.text("Object") == "NGC 2467"));
+        assert_eq!(app.dataset.statuses.len(), 1);
+        assert!(app.selected.is_some());
+        assert!(app.dataset.statuses.values().all(|s| !s.dirty));
+    }
+
+    #[test]
+    fn missing_configuration_is_reported_in_diagnostics_at_startup() {
+        let ctx = egui::Context::default();
+        let app = App::new(&ctx, test_options(None));
+        // The test executable has no rBlink.json beside it or two levels above.
+        let executable = std::env::current_exe().unwrap();
+        if config::locate(&executable).is_ok() {
+            return;
+        }
+        assert!(app.config.is_none());
+        let message = app
+            .diagnostics
+            .iter()
+            .find(|d| d.starts_with("rBlink.json not found (searched "))
+            .unwrap_or_else(|| panic!("{:?}", app.diagnostics));
+        for candidate in config::candidates(&executable) {
+            assert!(message.contains(&candidate.display().to_string()));
+        }
+        assert!(app.unseen_diagnostics >= 1);
+        assert!(!app.show_diagnostics);
+        assert!(
+            app.activity.starts_with("rBlink.json not found"),
+            "{}",
+            app.activity
+        );
+    }
+
+    #[test]
+    fn diagnostics_do_not_open_the_window_or_steal_table_focus() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/speedy/Abell 85");
+        app.dataset = cache::load(&root, None, &AtomicBool::new(false)).unwrap();
+        for frame in &mut app.dataset.frames {
+            frame.writable = true;
+        }
+        app.selected = Some(app.dataset.frames[0].path.clone());
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
+        app.table_focused = true;
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("review-table-focus")));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
+        app.unseen_diagnostics = 0;
+        let before = app.diagnostics.len();
+        app.error("example.jpg: unsupported preview\nsecond line");
+        assert!(!app.show_diagnostics);
+        assert_eq!(app.unseen_diagnostics, 1);
+        assert_eq!(app.diagnostics.len(), before + 1);
+        assert_eq!(app.activity, "example.jpg: unsupported preview");
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }],
+                ..Default::default()
+            },
+            |ctx| app.show(ctx),
+        );
+        assert_eq!(app.selected, Some(app.dataset.frames[1].path.clone()));
+        assert_eq!(
+            ctx.memory(|memory| memory.focused()),
+            Some(egui::Id::new("review-table-focus"))
+        );
+        app.show_diagnostics = true;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
+        assert_eq!(app.unseen_diagnostics, 0);
+        // Closing the window (or clicking any button) can leave egui focus on
+        // another widget; review keys must still reach the table.
+        app.show_diagnostics = false;
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("diagnostics-close")));
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::ArrowUp,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }],
+                ..Default::default()
+            },
+            |ctx| app.show(ctx),
+        );
+        assert_eq!(app.selected, Some(app.dataset.frames[0].path.clone()));
+        assert_eq!(
+            ctx.memory(|memory| memory.focused()),
+            Some(egui::Id::new("review-table-focus"))
+        );
+    }
+
+    #[test]
+    fn up_down_navigate_over_read_only_frames_without_changing_decisions() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/speedy/Abell 85");
+        let mut names: Vec<_> = std::fs::read_dir(&source)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "jpg"))
+            .collect();
+        names.sort();
+        for path in &names {
+            std::fs::copy(path, temp.path().join(path.file_name().unwrap())).unwrap();
+        }
+        // A second preview of the first exposure gives two frames the same status key,
+        // as when a cache holds two naming variants of one FITS file.
+        std::fs::copy(&names[0], temp.path().join("duplicate variant.jpg")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        app.user = Some("review-test".into());
+        app.dataset =
+            cache::load(temp.path(), Some("review-test"), &AtomicBool::new(false)).unwrap();
+        assert_eq!(app.dataset.frames.len(), 4);
+        let read_only: Vec<bool> = app.dataset.frames.iter().map(|f| !f.writable).collect();
+        assert_eq!(read_only.iter().filter(|r| **r).count(), 2);
+        let first = read_only.iter().position(|r| *r).unwrap();
+        app.selected = Some(app.dataset.frames[first].path.clone());
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
+        app.table_focused = true;
+        let diagnostics = app.diagnostics.len();
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }],
+                ..Default::default()
+            },
+            |ctx| app.show(ctx),
+        );
+        assert_eq!(
+            app.selected,
+            Some(app.dataset.frames[first + 1].path.clone())
+        );
+        assert_eq!(app.dataset.frames[first].own, Decision::New);
+        assert!(app.dataset.statuses.values().all(|s| !s.dirty));
+        assert_eq!(app.diagnostics.len(), diagnostics);
+        assert!(app.activity.starts_with("Decision not changed"));
+        app.selected = Some(app.dataset.frames[first].path.clone());
+        app.decide(true, 0);
+        assert_eq!(app.dataset.frames[first].own, Decision::New);
+    }
+
+    #[test]
+    fn target_availability_is_shown_below_the_statistics() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0));
+        let render = |app: &mut App| {
+            let mut output = None;
+            for _ in 0..3 {
+                output = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| app.show(ctx),
+                ));
+            }
+            output
+                .unwrap()
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) => Some((
+                        text.galley.job.text.clone(),
+                        text.galley.rect.translate(text.pos.to_vec2()),
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let find = |texts: &[(String, Rect)], wanted: &str| {
+            texts
+                .iter()
+                .find(|(text, _)| text.starts_with(wanted))
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("missing {wanted:?}"))
+        };
+        let empty = render(&mut app);
+        find(&empty, "Target availability");
+        find(&empty, "No target or site coordinates in the metadata");
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/vst/Collinder 69");
+        app.dataset = cache::load(&root, None, &AtomicBool::new(false)).unwrap();
+        let place = app.target_place().unwrap();
+        assert!((place.longitude - -99.382_222).abs() < 1e-5);
+        assert!((place.ra - 15.0 * (5.0 + 39.0 / 60.0 + 4.0 / 3600.0)).abs() < 1e-6);
+        let texts = render(&mut app);
+        let heading = find(&texts, "Target availability");
+        let integration = find(&texts, "Integration");
+        let caption = find(&texts, "Site time UTC-7 (estimated from longitude)");
+        let hints = find(&texts, "X  Keep / discard");
+        assert!(
+            texts
+                .iter()
+                .any(|(text, _)| text.starts_with("Highest after sunset")
+                    || text.starts_with("Below"))
+        );
+        assert!(integration.bottom() < heading.top());
+        assert!(heading.bottom() < caption.top() && caption.bottom() < hints.top());
+        assert!(screen.contains_rect(hints), "{hints:?}");
+        // The night is cached and reused for the same target.
+        let night = app.night.clone().unwrap();
+        render(&mut app);
+        assert_eq!(app.night.as_ref(), Some(&night));
+    }
+
+    #[test]
+    fn a_new_target_selects_new_or_not_discarded_and_reload_keeps_the_filter() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("test");
+        for project in ["speedy/Abell 85", "vst/Collinder 69"] {
+            let target = temp.path().join(project);
+            std::fs::create_dir_all(&target).unwrap();
+            for entry in std::fs::read_dir(fixtures.join(project)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|ext| ext == "jpg") {
+                    std::fs::copy(&path, target.join(path.file_name().unwrap())).unwrap();
+                }
+            }
+        }
+        let abell = temp.path().join("speedy/Abell 85");
+        let collinder = temp.path().join("vst/Collinder 69");
+        // Abell 85: every preview decided. Collinder 69: no decisions.
+        let decided: serde_json::Map<String, serde_json::Value> =
+            cache::load(&abell, None, &AtomicBool::new(false))
+                .unwrap()
+                .frames
+                .iter()
+                .map(|f| {
+                    (
+                        f.key.clone().unwrap(),
+                        serde_json::json!({"status": "\u{2718}"}),
+                    )
+                })
+                .collect();
+        std::fs::write(
+            abell.join("status-review-test.json"),
+            serde_json::to_vec(&decided).unwrap(),
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        app.user = Some("review-test".into());
+        app.config = None;
+        open_and_wait(&mut app, &ctx, &collinder);
+        assert!(app.filter == Filter::New);
+        assert_eq!(app.visible().len(), 5);
+        open_and_wait(&mut app, &ctx, &abell);
+        assert!(app.filter == Filter::NotDiscarded);
+        // All discarded: the list is empty and nothing is selected.
+        assert!(app.visible().is_empty());
+        assert_eq!(app.selected, None);
+        // Reloading the same target keeps the user's filter.
+        app.set_filter(Filter::All);
+        app.start(Action::Reload, &ctx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.busy {
+            assert!(std::time::Instant::now() < deadline);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(app.filter == Filter::All);
+        assert_eq!(preset_filter(&[]), Filter::NotDiscarded);
+    }
+
+    #[test]
+    fn decisions_keep_the_filtered_list_until_the_filter_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/vst/Collinder 69");
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "jpg") {
+                std::fs::copy(&path, temp.path().join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        app.user = Some("review-test".into());
+        app.dataset =
+            cache::load(temp.path(), Some("review-test"), &AtomicBool::new(false)).unwrap();
+        assert_eq!(app.dataset.frames.len(), 5);
+        let key = |key| egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+            ..Default::default()
+        };
+        app.set_filter(Filter::New);
+        app.selected = Some(app.dataset.frames[0].path.clone());
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
+        app.table_focused = true;
+        let path = |app: &App, index: usize| Some(app.dataset.frames[index].path.clone());
+        // Down marks each frame kept and moves on; no frame leaves the New list.
+        for step in 1..5 {
+            let _ = ctx.run(key(Key::ArrowDown), |ctx| app.show(ctx));
+            assert_eq!(app.visible().len(), 5);
+            assert_eq!(app.selected, path(&app, step));
+        }
+        assert_eq!(app.dataset.frames[4].own, Decision::New);
+        // Up marks the last frame kept too and walks back over frames that are no
+        // longer new.
+        let _ = ctx.run(key(Key::ArrowUp), |ctx| app.show(ctx));
+        assert_eq!(app.dataset.frames[4].own, Decision::Kept);
+        assert_eq!(app.selected, path(&app, 3));
+        // X discards without removing the frame either.
+        let _ = ctx.run(key(Key::X), |ctx| app.show(ctx));
+        assert_eq!(app.dataset.frames[3].own, Decision::Discarded);
+        assert_eq!(app.visible().len(), 5);
+        // Only a filter change recalculates the list: nothing is new any more.
+        app.set_filter(Filter::New);
+        assert!(app.visible().is_empty());
+        assert_eq!(app.selected, None);
+        app.set_filter(Filter::Discarded);
+        assert_eq!(app.visible(), vec![3]);
+        let _ = ctx.run(key(Key::X), |ctx| app.show(ctx));
+        assert_eq!(app.dataset.frames[3].own, Decision::Kept);
+        assert_eq!(app.visible(), vec![3]);
+        app.set_filter(Filter::Discarded);
+        assert!(app.visible().is_empty());
+    }
+
+    #[test]
+    fn frame_statistics_follow_decisions_in_the_same_frame() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/speedy/Abell 85");
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "jpg") {
+                std::fs::copy(&path, temp.path().join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        app.user = Some("review-test".into());
+        app.dataset =
+            cache::load(temp.path(), Some("review-test"), &AtomicBool::new(false)).unwrap();
+        app.selected = Some(app.dataset.frames[0].path.clone());
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0));
+        // (Total, Integration) as drawn in one and the same frame.
+        let stats = |app: &mut App, events: Vec<egui::Event>| -> (String, String) {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            );
+            let texts: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) => {
+                        Some((text.galley.job.text.clone(), text.pos))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let value = |name: &str| {
+                let label = texts.iter().find(|(text, _)| text == name).unwrap().1;
+                texts
+                    .iter()
+                    .filter(|(_, pos)| (pos.y - label.y).abs() < 2.0 && pos.x > label.x)
+                    .max_by(|a, b| a.1.x.total_cmp(&b.1.x))
+                    .unwrap()
+                    .0
+                    .clone()
+            };
+            (value("Total"), value("Integration"))
+        };
+        let pair = |total: &str, integration: &str| (total.to_string(), integration.to_string());
+        let _ = stats(&mut app, vec![]);
+        // Three 600 s frames are 30 minutes.
+        assert_eq!(stats(&mut app, vec![]), pair("3", "00:30"));
+        app.table_focused = true;
+        let x = egui::Event::Key {
+            key: Key::X,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        assert_eq!(app.canvas_fill(), theme::CANVAS);
+        // The frame that handles X already shows both new values.
+        assert_eq!(stats(&mut app, vec![x.clone()]), pair("2", "00:20"));
+        assert_eq!(app.canvas_fill(), theme::DISCARDED_CANVAS);
+        let down = egui::Event::Key {
+            key: Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        assert_eq!(
+            stats(&mut app, vec![down.clone(), x.clone()]),
+            pair("1", "00:10")
+        );
+        assert_eq!(stats(&mut app, vec![x.clone()]), pair("2", "00:20"));
+        let up = egui::Event::Key {
+            key: Key::ArrowUp,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        assert_eq!(stats(&mut app, vec![up, x]), pair("3", "00:30"));
+        assert_eq!(app.canvas_fill(), theme::CANVAS);
+        app.selected = None;
+        assert_eq!(app.canvas_fill(), theme::CANVAS);
+    }
+
+    /// Copies a fixture preview to `to`, replacing its COM JSON with `metadata`.
+    fn retagged_fixture(from: &Path, to: &Path, metadata: &serde_json::Value) {
+        let bytes = std::fs::read(from).unwrap();
+        let mut position = 2;
+        loop {
+            assert_eq!(bytes[position], 0xff);
+            let marker = bytes[position + 1];
+            let length = usize::from(u16::from_be_bytes([
+                bytes[position + 2],
+                bytes[position + 3],
+            ]));
+            if marker == 0xfe {
+                let json = serde_json::to_vec(metadata).unwrap();
+                let mut out = bytes[..position + 2].to_vec();
+                out.extend(u16::try_from(json.len() + 2).unwrap().to_be_bytes());
+                out.extend(json);
+                out.extend(&bytes[position + 2 + length..]);
+                std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                std::fs::write(to, out).unwrap();
+                return;
+            }
+            position += 2 + length;
+        }
+    }
+
+    #[test]
+    fn real_create_image_cache_reports_alias_and_object_of_its_test_data() {
+        // Contract test against the createImageCache used for testing; skipped
+        // when the binary or its FITS test data is not on this machine.
+        let program = Path::new(TEST_CREATE_IMAGE_CACHE);
+        let data = program.ancestors().nth(3).map(|root| root.join("test"));
+        let Some(data) = data.filter(|data| program.is_file() && data.is_dir()) else {
+            return;
+        };
+        let none = AtomicBool::new(false);
+        for (folder, alias, object) in [
+            ("speedy", "speedy", "Abell 85"),
+            ("cdk14", "cdk14", "NGC 2467"),
+        ] {
+            let found = process::detect_alias_object(program, &data.join(folder), &none).unwrap();
+            assert_eq!(
+                (found.alias.as_str(), found.object.as_str()),
+                (alias, object)
+            );
+        }
+    }
+
+    /// Runs an open on the worker until it finishes; returns the dialog's phases.
+    fn open_and_wait(app: &mut App, ctx: &egui::Context, path: &Path) -> Vec<String> {
+        app.start(Action::Open(path.to_path_buf()), ctx);
+        let mut phases: Vec<String> = vec![];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.busy {
+            assert!(std::time::Instant::now() < deadline, "{}", app.activity);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
+            if let Some(progress) = &app.progress_dialog {
+                if phases.last() != Some(&progress.phase) {
+                    phases.push(progress.phase.clone());
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        phases
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fits_open_uses_the_detected_project_dir_and_generates_only_when_needed() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test/speedy/Abell 85/ATR2600M_Lacerta FN1506c_Sii_100_600.00_2025-12-07_22-50-44_0.00°C_High Conversion Gain.jpg");
+        let mut metadata = serde_json::Value::Object(cache::metadata(&fixture).unwrap());
+        metadata["Alias"] = "speedy".into();
+        let lights = tempfile::tempdir().unwrap();
+        std::fs::write(lights.path().join("night 1.fits"), b"").unwrap();
+        // A JPEG in the FITS folder is ignored.
+        std::fs::copy(&fixture, lights.path().join("stray.jpg")).unwrap();
+        let cache_root = tempfile::tempdir().unwrap();
+        let project = cache_root.path().join("speedy").join("Abell 85");
+        retagged_fixture(&fixture, &project.join("night 1.jpg"), &metadata);
+        // Same stem in another object's or another alias's directory: never
+        // looked at, because createImageCache names the exact directory.
+        retagged_fixture(
+            &fixture,
+            &cache_root.path().join("speedy/Other/night 1.jpg"),
+            &metadata,
+        );
+        retagged_fixture(
+            &fixture,
+            &cache_root.path().join("vst/Abell 85/night 1.jpg"),
+            &metadata,
+        );
+
+        // Stand-in for createImageCache that logs its arguments.
+        let tools = tempfile::tempdir().unwrap();
+        let log = tools.path().join("calls.log");
+        let program = tools.path().join("createImageCache");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\n[ \"$3\" = --detect-alias-object ] && echo 'speedy/Abell 85'\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let calls = || std::fs::read_to_string(&log).unwrap_or_default();
+
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            &ctx,
+            Options {
+                directory: None,
+                create_image_cache: Some(program.clone()),
+            },
+        );
+        app.config = None;
+        app.cache_root = Some(cache_root.path().to_path_buf());
+        let phases = open_and_wait(&mut app, &ctx, lights.path());
+        assert!(
+            !phases.iter().any(|phase| phase == "Generating previews"),
+            "{phases:?}"
+        );
+        assert_eq!(
+            calls(),
+            format!(
+                "--basedir {} --detect-alias-object\n",
+                lights.path().display()
+            )
+        );
+        assert_eq!(app.root, vec![project.clone()]);
+        assert_eq!(app.dataset.frames.len(), 1);
+        assert_eq!(app.dataset.frames[0].text("Alias"), "speedy");
+
+        // A preview without the Alias key is incomplete: the generator runs once.
+        metadata.as_object_mut().unwrap().remove("Alias");
+        retagged_fixture(&fixture, &project.join("night 1.jpg"), &metadata);
+        std::fs::remove_file(&log).unwrap();
+        let phases = open_and_wait(&mut app, &ctx, lights.path());
+        assert!(
+            phases.iter().any(|phase| phase == "Generating previews"),
+            "{phases:?}"
+        );
+        assert_eq!(
+            calls(),
+            format!(
+                "--basedir {0} --detect-alias-object\n--basedir {0} --targetdir {1}\n",
+                lights.path().display(),
+                cache_root.path().display()
+            )
+        );
+        // The stand-in wrote nothing, so the preview is still reported incomplete.
+        assert!(app
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("still have no complete preview")));
+        assert_eq!(app.dataset.frames.len(), 1);
+
+        // Without a detectable alias the open fails instead of guessing a directory.
+        std::fs::write(&program, "#!/bin/sh\nexit 1\n").unwrap();
+        let frames = app.dataset.frames.len();
+        open_and_wait(&mut app, &ctx, lights.path());
+        assert!(app
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("no telescope alias and object detected")));
+        assert_eq!(app.dataset.frames.len(), frames);
+    }
+
+    #[test]
+    fn opening_a_new_target_replaces_the_previous_grid() {
+        let ctx = egui::Context::default();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("test");
+        let run_until_idle = |app: &mut App| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
+                if !app.busy {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "{}", app.activity);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let mut app = App::new(&ctx, test_options(Some(fixtures.join("cdk14/NGC 2467"))));
+        run_until_idle(&mut app);
+        assert_eq!(app.dataset.frames.len(), 5);
+        app.focus = Some([10.0, 10.0]);
+        app.start(Action::Open(fixtures.join("speedy/Abell 85")), &ctx);
+        run_until_idle(&mut app);
+        assert_eq!(app.dataset.frames.len(), 3);
+        assert!(app
+            .dataset
+            .frames
+            .iter()
+            .all(|frame| frame.text("Object") == "Abell 85"));
+        assert_eq!(app.root, vec![fixtures.join("speedy/Abell 85")]);
+        assert_eq!(app.dataset.statuses.len(), 1);
+        assert_eq!(app.selected, Some(app.dataset.frames[0].path.clone()));
+        assert_eq!(app.focus, None);
+        assert!(app.textures.iter().all(|texture| app
+            .dataset
+            .frames
+            .iter()
+            .any(|frame| frame.path == texture.path)));
+    }
+
+    #[test]
+    fn decisions_navigation_filters_and_overview_follow_review_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/speedy/Abell 85");
+        for entry in std::fs::read_dir(root).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().extension().is_some_and(|s| s == "jpg") {
+                std::fs::copy(entry.path(), temp.path().join(entry.file_name())).unwrap();
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        app.user = Some("review-test".into());
+        app.dataset =
+            cache::load(temp.path(), Some("review-test"), &AtomicBool::new(false)).unwrap();
+        app.selected = Some(app.dataset.frames[0].path.clone());
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
+        app.table_focused = true;
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("review-table-focus")));
+        for key in [
+            Key::ArrowDown,
+            Key::ArrowDown,
+            Key::ArrowDown,
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::ArrowUp,
+            Key::ArrowUp,
+            Key::ArrowUp,
+        ] {
+            let before = app
+                .dataset
+                .frames
+                .iter()
+                .position(|frame| Some(&frame.path) == app.selected.as_ref())
+                .unwrap();
+            let expected = if key == Key::ArrowDown {
+                (before + 1).min(app.dataset.frames.len() - 1)
+            } else {
+                before.saturating_sub(1)
+            };
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: true,
+                        modifiers: Default::default(),
+                    }],
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            );
+            assert_eq!(
+                app.selected,
+                Some(app.dataset.frames[expected].path.clone()),
+                "review navigation lost focus for {key:?}"
+            );
+            assert_eq!(
+                ctx.memory(|memory| memory.focused()),
+                Some(egui::Id::new("review-table-focus"))
+            );
+        }
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }],
+                ..Default::default()
+            },
+            |ctx| app.show(ctx),
+        );
+        assert_ne!(
+            ctx.memory(|memory| memory.focused()),
+            Some(egui::Id::new("review-table-focus"))
+        );
+        let selected = app.selected.clone();
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }],
+                ..Default::default()
+            },
+            |ctx| app.show(ctx),
+        );
+        assert_eq!(app.selected, selected);
+
+        app.dataset =
+            cache::load(temp.path(), Some("review-test"), &AtomicBool::new(false)).unwrap();
+        app.table_focused = true;
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("review-table-focus")));
+        let key = egui::Event::Key {
+            key: Key::X,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![key],
+                ..Default::default()
+            },
+            |ctx| app.show(ctx),
+        );
+        assert_eq!(app.dataset.frames[0].own, Decision::Discarded);
+        app.decide(true, 0);
+        app.decide(false, 1);
+        assert_eq!(app.dataset.frames[0].own, Decision::Kept);
+        assert_eq!(app.selected, Some(app.dataset.frames[1].path.clone()));
+        app.decide(true, 0);
+        assert_eq!(app.dataset.frames[1].own, Decision::Discarded);
+        assert_eq!(
+            model::overview(&app.dataset.frames)
+                .iter()
+                .map(|row| row.count)
+                .sum::<usize>(),
+            2
+        );
+        app.decide(false, 1);
+        assert_eq!(app.dataset.frames[1].own, Decision::Discarded);
+        app.set_filter(Filter::New);
+        assert_eq!(app.visible().len(), 1);
+        let only = app.selected.clone();
+        app.decide(false, 1);
+        // Deciding keeps the frame in the filtered list until the filter changes.
+        assert_eq!(app.dataset.frames[2].own, Decision::Kept);
+        assert_eq!(app.visible().len(), 1);
+        assert_eq!(app.selected, only);
+        app.set_filter(Filter::New);
+        assert!(app.visible().is_empty());
+        assert_eq!(app.selected, None);
+        status::save(&mut app.dataset.statuses, Some("review-test")).unwrap();
+        let loaded =
+            cache::load(temp.path(), Some("review-test"), &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            loaded
+                .frames
+                .iter()
+                .filter(|f| f.own == Decision::Kept)
+                .count(),
+            2
+        );
+        assert_eq!(
+            loaded
+                .frames
+                .iter()
+                .filter(|f| f.own == Decision::Discarded)
+                .count(),
+            1
+        );
+    }
+}
