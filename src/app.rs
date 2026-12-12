@@ -18,13 +18,20 @@ use crate::{align, process, remote, sky, status};
 const MIN_TABLE_ROWS: usize = 5;
 const TABLE_ROW_HEIGHT: f32 = 27.0;
 /// Width of the right-hand info panel with the frame statistics.
-const INFO_PANEL_WIDTH: f32 = 209.0;
+const INFO_PANEL_WIDTH: f32 = 550.0;
+/// Height of one frame-quality graph.
+const QUALITY_GRAPH_HEIGHT: f32 = 90.0;
+/// The two graphs per group, as indices into `model::QUALITY_FIELDS`: star
+/// count and eccentricity, then HFR and median.
+const QUALITY_PANELS: [&[usize]; 2] = [&[3, 2], &[1, 0]];
 /// Font size of the frame statistics (the small text style is 11).
 const STATISTICS_FONT_SIZE: f32 = 14.0;
-/// Height of the target-availability plot, and of the whole section with its
-/// heading and caption, which the statistics leave free.
+/// Unsaved decisions are saved automatically after this long...
+const AUTOSAVE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+/// ...once the user has not pressed a key or clicked for this long.
+const AUTOSAVE_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Height of the target-availability plot.
 const AVAILABILITY_PLOT_HEIGHT: f32 = 120.0;
-const AVAILABILITY_SECTION_HEIGHT: f32 = 190.0;
 /// Height of Remote Open's project tree; it does not change with the selection.
 const REMOTE_TREE_HEIGHT: f32 = 300.0;
 /// Filter rows the tree's statistics area shows without scrolling.
@@ -228,9 +235,47 @@ struct RemoteTree {
     rows: Vec<remote::Project>,
     /// Scroll the selected row into view in the next frame.
     scroll: bool,
+    /// Set when the tree opens: restore the remembered scroll position once.
+    restore_offset: bool,
+}
+
+/// What Remote Open's tree remembers between openings, for this session.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RemoteTreeMemory {
+    /// Datasources the user expanded; all start collapsed. Datasources whose
+    /// clone failed are always shown expanded, so the error is visible.
+    expanded: std::collections::BTreeSet<String>,
+    /// The last selected project.
+    selected: Option<remote::Project>,
+    /// Vertical scroll position of the tree.
+    offset: f32,
 }
 
 impl RemoteTree {
+    /// A newly opened tree with the remembered selection (if that project is
+    /// still listed) and scroll position.
+    fn open(sources: Vec<TreeSource>, memory: &RemoteTreeMemory) -> Self {
+        let selected = memory.selected.clone().filter(|selected| {
+            sources.iter().any(|source| {
+                source.name == selected.source
+                    && source.projects.as_ref().is_ok_and(|projects| {
+                        projects.iter().any(|project| project.name == selected.name)
+                    })
+            })
+        });
+        Self {
+            sources,
+            selected,
+            restore_offset: true,
+            ..Default::default()
+        }
+    }
+
+    /// Whether a datasource's projects (or its clone error) are shown.
+    fn is_open(source: &TreeSource, memory: &RemoteTreeMemory) -> bool {
+        source.projects.is_err() || memory.expanded.contains(&source.name)
+    }
+
     /// Moves the selection `steps` rows down (negative: up), without wrapping.
     /// Without a selection, the first row is selected.
     fn step(&mut self, steps: i32) {
@@ -344,7 +389,7 @@ pub struct App {
     shown: Option<PathBuf>,
     failed_image: Option<PathBuf>,
     image_requests: Option<mpsc::SyncSender<ImageRequest>>,
-    /// "Align stars" checkbox (off at start).
+    /// "Align stars" checkbox (on at start).
     align_stars: bool,
     /// The reference frame of the alignment: by default the best not-discarded
     /// frame of the target, or the one chosen with "Set as reference".
@@ -377,6 +422,9 @@ pub struct App {
     clone_dialog: Option<Vec<CloneRow>>,
     /// Remote Open's project tree, after cloning.
     remote_tree: Option<RemoteTree>,
+    /// Expanded datasources, selection and scroll position of the tree,
+    /// kept for the rest of the session.
+    remote_memory: RemoteTreeMemory,
     /// Delete confirmation, after the originals were checked.
     delete_plan: Option<DeletePlan>,
     /// The running operation is an Open...: its result brings its own FITS links.
@@ -394,6 +442,15 @@ pub struct App {
     /// Tonight's altitudes for the loaded target, recomputed when the target or
     /// the night changes.
     night: Option<(sky::Place, sky::Night)>,
+    /// When decisions first became unsaved (`None`: everything saved).
+    dirty_since: Option<std::time::Instant>,
+    /// Last key press or click, for autosaving only while idle.
+    last_input: std::time::Instant,
+    /// The running Save was started by autosave.
+    autosaving: bool,
+    /// An autosave failed; no further autosave until the next decision or a
+    /// successful save, so the same error is not repeated every minute.
+    autosave_paused: bool,
     /// Frames decided since the filter last changed. They stay visible even if
     /// they no longer match, so a decision never shrinks the filtered list; only
     /// a filter change (or a new load) does.
@@ -538,7 +595,7 @@ impl App {
             shown: None,
             failed_image: None,
             image_requests: Some(requests),
-            align_stars: false,
+            align_stars: true,
             reference: None,
             alignments: Default::default(),
             aligning: None,
@@ -560,6 +617,7 @@ impl App {
             cloned: BTreeMap::new(),
             clone_dialog: None,
             remote_tree: None,
+            remote_memory: RemoteTreeMemory::default(),
             delete_plan: None,
             opening: false,
             one_to_one: false,
@@ -573,6 +631,10 @@ impl App {
             create_image_cache,
             night: None,
             pinned: Default::default(),
+            dirty_since: None,
+            last_input: std::time::Instant::now(),
+            autosaving: false,
+            autosave_paused: false,
         };
         // Start-up problems (for example a missing rBlink.json) are reported like
         // any other diagnostic: status line plus highlighted Diagnostics button.
@@ -615,6 +677,7 @@ impl App {
             return;
         }
         self.busy = true;
+        self.autosaving = false;
         self.opening = matches!(action, Action::Open(_));
         let title = match &action {
             Action::Open(_) => Some("Opening folder".to_string()),
@@ -1071,7 +1134,14 @@ impl App {
                     }
                     self.dataset.statuses = statuses;
                     match result {
-                        Ok(Outcome::Saved) => self.activity = "Decisions saved.".into(),
+                        Ok(Outcome::Saved) => {
+                            self.autosave_paused = false;
+                            self.activity = if self.autosaving {
+                                "Decisions saved automatically.".into()
+                            } else {
+                                "Decisions saved.".into()
+                            };
+                        }
                         Ok(Outcome::Synced) => {
                             self.activity = "Sync complete. Open a folder to review.".into();
                         }
@@ -1117,10 +1187,7 @@ impl App {
                                     self.error(format!("Remote Open, {}: {error}", source.name));
                                 }
                             }
-                            self.remote_tree = Some(RemoteTree {
-                                sources: tree,
-                                ..Default::default()
-                            });
+                            self.remote_tree = Some(RemoteTree::open(tree, &self.remote_memory));
                             self.activity = "Choose a project to open.".into();
                         }
                         Ok(Outcome::Loaded(root, dataset)) => {
@@ -1199,11 +1266,63 @@ impl App {
                         }
                         Err(error) => {
                             self.activity = "Operation stopped; see diagnostics.".into();
-                            self.error(error);
+                            if self.autosaving {
+                                self.autosave_paused = true;
+                                self.error(format!(
+                                    "Automatic save failed; decisions are still unsaved: {error}"
+                                ));
+                            } else {
+                                self.error(error);
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// Saves unsaved decisions once they are [`AUTOSAVE_AFTER`] old and the user
+    /// has been idle for [`AUTOSAVE_IDLE`], unless an operation or dialog is
+    /// active or the last autosave failed. A crash then loses at most about a
+    /// minute of decisions.
+    fn autosave(&mut self, ctx: &egui::Context) {
+        let now = std::time::Instant::now();
+        if ctx.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(event, egui::Event::Key { pressed: true, .. })
+                    || matches!(event, egui::Event::PointerButton { pressed: true, .. })
+            })
+        }) {
+            self.last_input = now;
+        }
+        let dirty = self.dataset.statuses.values().any(|status| status.dirty);
+        match (dirty, self.dirty_since) {
+            (false, _) => self.dirty_since = None,
+            (true, None) => self.dirty_since = Some(now),
+            (true, Some(_)) => {}
+        }
+        let Some(since) = self.dirty_since else {
+            return;
+        };
+        let blocked = self.busy
+            || self.autosave_paused
+            || self.reload_prompt
+            || self.close_prompt
+            || self.folder_dialog
+            || self.remote_tree.is_some()
+            || self.delete_plan.is_some();
+        let due = now.duration_since(since) >= AUTOSAVE_AFTER
+            && now.duration_since(self.last_input) >= AUTOSAVE_IDLE;
+        if !blocked && due {
+            self.start(Action::Save, ctx);
+            self.autosaving = true;
+            self.activity = "Saving decisions automatically...".into();
+        } else if !blocked {
+            // Wake up when the save becomes due, even without input.
+            let wait = (since + AUTOSAVE_AFTER)
+                .max(self.last_input + AUTOSAVE_IDLE)
+                .saturating_duration_since(now);
+            ctx.request_repaint_after(wait.max(std::time::Duration::from_millis(100)));
         }
     }
 
@@ -1236,6 +1355,7 @@ impl App {
             .frame(theme::dark_dialog())
             .backdrop_color(Color32::from_black_alpha(170))
             .show(ctx, |ui| {
+                theme::dialog_widgets(ui);
                 ui.set_width(620.0);
                 ui.label(
                     egui::RichText::new("Delete FITS originals permanently?")
@@ -1402,11 +1522,13 @@ impl App {
             return;
         };
         egui::Modal::new(egui::Id::new("clone-dialog")).show(ctx, |ui| {
+            theme::dialog_widgets(ui);
             ui.set_width(460.0);
             ui.label(
                 egui::RichText::new("Cloning remote previews")
                     .strong()
-                    .size(16.0),
+                    .size(16.0)
+                    .color(Color32::WHITE),
             );
             ui.add_space(6.0);
             egui::Grid::new("clone-rows")
@@ -1485,7 +1607,10 @@ impl App {
         }
         close |= escape;
         let mut rows = vec![];
+        let mut toggled: Option<String> = None;
         let scroll = std::mem::take(&mut tree.scroll);
+        let restore_offset = std::mem::take(&mut tree.restore_offset);
+        let mut offset = self.remote_memory.offset;
         let cache_root = self.cache_root.clone();
         let directory = |project: &remote::Project| {
             cache_root
@@ -1495,10 +1620,12 @@ impl App {
         let selected_dir = tree.selected.as_ref().and_then(directory);
         self.request_stats(selected_dir.as_deref());
         let stats = &self.stats;
+        let memory = &self.remote_memory;
         egui::Modal::new(egui::Id::new("remote-tree"))
             .frame(theme::dark_dialog())
             .backdrop_color(Color32::from_black_alpha(170))
             .show(ctx, |ui| {
+                theme::dialog_widgets(ui);
                 ui.set_width(460.0);
                 // Dark list: headers and hovered rows stay dark so bold rows stand out.
                 let visuals = ui.visuals_mut();
@@ -1506,7 +1633,7 @@ impl App {
                 visuals.widgets.hovered.bg_fill = theme::STRIPE;
                 visuals.widgets.inactive.weak_bg_fill = theme::BACKGROUND;
                 visuals.widgets.active.weak_bg_fill = theme::STRIPE;
-                ui.label(egui::RichText::new("Remote projects").strong().size(16.0));
+                ui.label(dialog_title("Remote projects"));
                 ui.label(
                     egui::RichText::new("Bold: previews without your decision")
                         .small()
@@ -1514,76 +1641,83 @@ impl App {
                 );
                 ui.add_space(6.0);
                 // The tree keeps one height; the statistics get their own area.
-                egui::ScrollArea::vertical()
+                let mut area = egui::ScrollArea::vertical()
                     .id_salt("remote-tree-scroll")
                     .min_scrolled_height(REMOTE_TREE_HEIGHT)
                     .max_height(REMOTE_TREE_HEIGHT)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for source in &tree.sources {
-                            egui::CollapsingHeader::new(
-                                egui::RichText::new(&source.name)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .id_salt(("remote-source", &source.name))
-                            .default_open(true)
-                            .show(ui, |ui| match &source.projects {
-                                Err(error) => {
-                                    ui.label(
-                                        egui::RichText::new(format!("Clone failed: {error}"))
-                                            .color(theme::WARNING),
+                    .auto_shrink([false, false]);
+                if restore_offset {
+                    area = area.vertical_scroll_offset(memory.offset);
+                }
+                let output = area.show(ui, |ui| {
+                    for source in &tree.sources {
+                        let open = RemoteTree::is_open(source, memory);
+                        let header = egui::CollapsingHeader::new(
+                            egui::RichText::new(&source.name)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .id_salt(("remote-source", &source.name))
+                        .open(Some(open))
+                        .show(ui, |ui| match &source.projects {
+                            Err(error) => {
+                                ui.label(
+                                    egui::RichText::new(format!("Clone failed: {error}"))
+                                        .color(theme::WARNING),
+                                );
+                            }
+                            Ok(projects) if projects.is_empty() => {
+                                ui.label(egui::RichText::new("No projects").color(theme::MUTED));
+                            }
+                            Ok(projects) => {
+                                for project in projects {
+                                    let id = remote::Project {
+                                        source: source.name.clone(),
+                                        name: project.name.clone(),
+                                    };
+                                    // Once its statistics are loaded, the exact number of
+                                    // undecided frames replaces the estimate.
+                                    let exact = directory(&id)
+                                        .and_then(|dir| stats.get(&dir))
+                                        .and_then(|stats| stats.as_ref().ok())
+                                        .map(|stats| stats.new);
+                                    let count =
+                                        exact.or(project.unprocessed.as_ref().ok().copied());
+                                    let (count, open) = match count {
+                                        Some(count) => (count.to_string(), count > 0),
+                                        None => ("?".to_string(), false),
+                                    };
+                                    let response = project_row(
+                                        ui,
+                                        &project.name,
+                                        &count,
+                                        open,
+                                        tree.selected.as_ref() == Some(&id),
                                     );
-                                }
-                                Ok(projects) if projects.is_empty() => {
-                                    ui.label(
-                                        egui::RichText::new("No projects").color(theme::MUTED),
-                                    );
-                                }
-                                Ok(projects) => {
-                                    for project in projects {
-                                        let id = remote::Project {
-                                            source: source.name.clone(),
-                                            name: project.name.clone(),
-                                        };
-                                        // Once its statistics are loaded, the exact number of
-                                        // undecided frames replaces the estimate.
-                                        let exact = directory(&id)
-                                            .and_then(|dir| stats.get(&dir))
-                                            .and_then(|stats| stats.as_ref().ok())
-                                            .map(|stats| stats.new);
-                                        let count =
-                                            exact.or(project.unprocessed.as_ref().ok().copied());
-                                        let (count, open) = match count {
-                                            Some(count) => (count.to_string(), count > 0),
-                                            None => ("?".to_string(), false),
-                                        };
-                                        let response = project_row(
-                                            ui,
-                                            &project.name,
-                                            &count,
-                                            open,
-                                            tree.selected.as_ref() == Some(&id),
-                                        );
-                                        let response = match &project.unprocessed {
-                                            Err(error) => response.on_hover_text(error),
-                                            Ok(_) => response,
-                                        };
-                                        if scroll && tree.selected.as_ref() == Some(&id) {
-                                            response.scroll_to_me(None);
-                                        }
-                                        if response.clicked() {
-                                            tree.selected = Some(id.clone());
-                                        }
-                                        rows.push(id.clone());
-                                        if response.double_clicked() {
-                                            chosen = Some(id);
-                                        }
+                                    let response = match &project.unprocessed {
+                                        Err(error) => response.on_hover_text(error),
+                                        Ok(_) => response,
+                                    };
+                                    if scroll && tree.selected.as_ref() == Some(&id) {
+                                        response.scroll_to_me(None);
+                                    }
+                                    if response.clicked() {
+                                        tree.selected = Some(id.clone());
+                                    }
+                                    rows.push(id.clone());
+                                    if response.double_clicked() {
+                                        chosen = Some(id);
                                     }
                                 }
-                            });
+                            }
+                        });
+                        // A failed clone stays open so its error remains visible.
+                        if header.header_response.clicked() && source.projects.is_ok() {
+                            toggled = Some(source.name.clone());
                         }
-                    });
+                    }
+                });
+                offset = output.state.offset.y;
                 ui.separator();
                 project_statistics(
                     ui,
@@ -1604,6 +1738,14 @@ impl App {
                 });
             });
         tree.rows = rows;
+        let memory = &mut self.remote_memory;
+        if let Some(name) = toggled {
+            if !memory.expanded.remove(&name) {
+                memory.expanded.insert(name);
+            }
+        }
+        memory.selected = tree.selected.clone();
+        memory.offset = offset;
         if let Some(project) = chosen {
             self.stats.clear();
             self.open_remote_project(project, ctx);
@@ -1707,6 +1849,7 @@ impl App {
                 Decision::Kept
             };
             status::set(frame, &mut self.dataset.statuses, decision);
+            self.autosave_paused = false;
             self.pinned.insert(frame.path.clone());
         } else {
             // Navigation still works; only the decision is refused. The cause was
@@ -1914,8 +2057,11 @@ impl App {
                 egui::Button::new("Sync project"),
             );
             ui.separator();
-            ui.checkbox(&mut self.align_stars, "Align stars")
-                .on_hover_text("Shift and rotate every frame onto the reference frame's stars");
+            ui.checkbox(
+                &mut self.align_stars,
+                egui::RichText::new("Align stars").color(Color32::WHITE),
+            )
+            .on_hover_text("Shift and rotate every frame onto the reference frame's stars");
             let can_set =
                 self.align_stars && self.selected.is_some() && self.selected != self.reference;
             let set = ui.add_enabled(can_set, egui::Button::new("Set as reference"));
@@ -1986,6 +2132,11 @@ impl App {
         let visible = self.visible();
         let selected = self.selected.clone();
         let mut clicked = None;
+        // The selected row is grey rather than blue, so the green status icons
+        // stay visible.
+        ui.visuals_mut().selection.bg_fill = theme::TABLE_SELECTION;
+        // Text of the selected row in white instead of the theme's light blue.
+        ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0_f32, Color32::WHITE);
         // Only the selected row is highlighted; no separate row-hover highlight.
         ui.visuals_mut().widgets.hovered.bg_fill = Color32::TRANSPARENT;
         let mut table = TableBuilder::new(ui)
@@ -2107,7 +2258,9 @@ impl App {
                 .strong()
                 .color(theme::ACCENT),
         );
-        let rows = model::overview(&self.dataset.frames);
+        // Filter/duration groups whose frames are all discarded are left out here.
+        let mut rows = model::overview(&self.dataset.frames);
+        rows.retain(|row| row.count > 0);
         if rows.is_empty() {
             ui.label(
                 egui::RichText::new("No frames")
@@ -2116,12 +2269,113 @@ impl App {
             );
             return;
         }
+        // About eight rows; the quality graphs below get the rest of the panel.
         egui::ScrollArea::vertical()
             .id_salt("frame-statistics")
-            .max_height((ui.available_height() - 60.0 - AVAILABILITY_SECTION_HEIGHT).max(40.0))
+            .max_height(200.0)
             .show(ui, |ui| {
                 statistics_grid(ui, "frame-statistics-grid", &rows);
             });
+    }
+
+    /// Frame-quality graphs: one per statistics row, with ADUMedian, HFR,
+    /// Eccentricity and DetectedStars of its frames in exposure order. Each line
+    /// is scaled to its own range; discarded frames are red dots; the selected
+    /// frame is marked; a click selects the nearest frame.
+    fn quality_graphs(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("FRAME QUALITY")
+                .size(STATISTICS_FONT_SIZE)
+                .strong()
+                .color(theme::ACCENT),
+        );
+        ui.horizontal_wrapped(|ui| {
+            // Legend in the order of the two graphs; the second line of each
+            // graph is dashed, so lines differ by more than their color. The
+            // samples are drawn, because the bundled fonts have no line or
+            // cross symbols.
+            for panel in QUALITY_PANELS {
+                for (position, field) in panel.iter().enumerate() {
+                    let name = ["Median", "HFR", "Eccentricity", "Stars"][*field];
+                    let color = theme::QUALITY_COLORS[*field];
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(18.0, 10.0), Sense::hover());
+                    let ends = [rect.left_center(), rect.right_center()];
+                    let stroke = egui::Stroke::new(1.6_f32, color);
+                    if position == 0 {
+                        ui.painter().line_segment(ends, stroke);
+                    } else {
+                        ui.painter()
+                            .extend(egui::Shape::dashed_line(&ends, stroke, 4.0, 3.0));
+                    }
+                    ui.label(egui::RichText::new(name).small().color(color));
+                }
+            }
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+            draw_cross(ui.painter(), rect.center());
+            ui.label(
+                egui::RichText::new("discarded")
+                    .small()
+                    .color(theme::DISCARDED_POINT),
+            );
+        });
+        // Only the group (filter and exposure time) of the selected frame, with
+        // all its frames; discarded ones are marked with a cross.
+        let Some(current) = self
+            .selected
+            .as_ref()
+            .and_then(|path| self.dataset.frames.iter().find(|frame| &frame.path == path))
+        else {
+            ui.label(
+                egui::RichText::new("Select a frame to see the quality of its filter")
+                    .small()
+                    .color(theme::MUTED),
+            );
+            return;
+        };
+        let (filter, duration) = (current.text("FilterName"), current.number("Duration"));
+        let graphs: Vec<_> = model::quality_graphs(&self.dataset.frames, |frame| {
+            frame.text("FilterName") == filter && frame.number("Duration") == duration
+        });
+        let mut clicked = None;
+        let selected = self.selected.clone();
+        for graph in &graphs {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} {}",
+                    graph.row.filter,
+                    graph.row.duration_text()
+                ))
+                .small()
+                .color(Color32::WHITE),
+            );
+            for fields in QUALITY_PANELS {
+                if let Some(path) = quality_graph(ui, graph, fields, selected.as_deref()) {
+                    clicked = Some(path);
+                }
+                ui.add_space(2.0);
+            }
+            ui.add_space(4.0);
+        }
+        if let Some(path) = clicked {
+            // A frame the current filter hides switches to the filter that shows
+            // it, instead of being added to a list it does not belong to.
+            let hidden = !self
+                .visible()
+                .iter()
+                .any(|i| self.dataset.frames[*i].path == path);
+            let own = self
+                .dataset
+                .frames
+                .iter()
+                .find(|frame| frame.path == path)
+                .map(|frame| frame.own);
+            if let (true, Some(own)) = (hidden, own) {
+                self.set_filter(filter_showing(own));
+            }
+            self.selected = Some(path);
+            self.scroll_to_selected = true;
+            self.table_focused = true;
+        }
     }
 
     /// Target and site position of the loaded target: from the first frame
@@ -2481,10 +2735,11 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         if self.reload_prompt {
-            egui::Window::new("Discard unsaved decisions?")
+            egui::Window::new(dialog_title("Discard unsaved decisions?"))
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
+                    theme::dialog_widgets(ui);
                     ui.label(
                         "Reloading replaces unsaved decisions with the current files on disk.",
                     );
@@ -2499,10 +2754,11 @@ impl App {
         }
         if self.show_diagnostics {
             self.unseen_diagnostics = 0;
-            egui::Window::new("Diagnostics")
+            egui::Window::new(dialog_title("Diagnostics"))
                 .open(&mut self.show_diagnostics)
                 .default_width(650.0)
                 .show(ctx, |ui| {
+                    theme::dialog_widgets(ui);
                     egui::ScrollArea::vertical()
                         .max_height(400.0)
                         .show(ui, |ui| {
@@ -2518,8 +2774,9 @@ impl App {
         self.delete_dialog_ui(ctx);
         if let Some(progress) = self.progress_dialog.clone() {
             egui::Modal::new(egui::Id::new("progress-dialog")).show(ctx, |ui| {
+                theme::dialog_widgets(ui);
                 ui.set_width(460.0);
-                ui.label(egui::RichText::new(&progress.title).strong().size(16.0));
+                ui.label(dialog_title(&progress.title));
                 ui.add_space(6.0);
                 let counter = match progress.total {
                     Some(total) if total > 0 => {
@@ -2555,7 +2812,8 @@ impl App {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         if self.close_prompt {
-            egui::Window::new("Operation in progress").collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new(dialog_title("Operation in progress")).collapsible(false).resizable(false).show(ctx, |ui| {
+                theme::dialog_widgets(ui);
                 ui.label("Cancel the current operation before closing. Unsaved decisions will be retained.");
                 if ui.button("Cancel operation").clicked() { self.cancel.store(true,Ordering::Relaxed); self.close_prompt = false; }
                 if ui.button("Keep working").clicked() { self.close_prompt = false; }
@@ -2573,6 +2831,7 @@ impl eframe::App for App {
 impl App {
     fn show(&mut self, ctx: &egui::Context) {
         self.events(ctx);
+        self.autosave(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.busy {
@@ -2622,38 +2881,62 @@ impl App {
             .exact_width(INFO_PANEL_WIDTH)
             .frame(theme::dark_panel())
             .show(ctx, |ui| {
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new("FRAMES")
-                        .small()
-                        .strong()
-                        .color(theme::ACCENT),
-                );
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} visible / {} total",
-                        self.visible().len(),
-                        self.dataset.frames.len()
-                    ))
-                    .small()
-                    .color(theme::MUTED),
-                );
-                if self.dataset.statuses.values().any(|status| status.dirty) {
-                    ui.label(
-                        egui::RichText::new("Unsaved decisions")
-                            .small()
-                            .color(theme::WARNING),
-                    );
-                }
-                ui.add_space(8.0);
-                ui.separator();
-                self.statistics(ui);
-                ui.separator();
-                self.availability(ui);
-                ui.separator();
-                for hint in ["Up / Down  Review", "X  Keep / discard"] {
-                    ui.label(egui::RichText::new(hint).small().color(theme::MUTED));
-                }
+                // The panel content scrolls as one area when the window is too
+                // low for all quality graphs.
+                egui::ScrollArea::vertical()
+                    .id_salt("info-panel")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(8.0);
+                        // Frame counts on the left, the key hints on the right.
+                        ui.horizontal_top(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new("FRAMES")
+                                        .small()
+                                        .strong()
+                                        .color(theme::ACCENT),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} visible / {} total{}",
+                                        self.visible().len(),
+                                        self.dataset.frames.len(),
+                                        model::last_exposure_date(&self.dataset.frames)
+                                            .map(|date| format!(" · last frame {date}"))
+                                            .unwrap_or_default()
+                                    ))
+                                    .small()
+                                    .color(theme::MUTED),
+                                );
+                                // Always laid out, invisible when everything is saved, so
+                                // the area keeps its height when the note goes away.
+                                let dirty =
+                                    self.dataset.statuses.values().any(|status| status.dirty);
+                                ui.label(egui::RichText::new("Unsaved decisions").small().color(
+                                    if dirty {
+                                        theme::WARNING
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    },
+                                ));
+                            });
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                                for hint in ["Up / Down  Review", "X  Keep / discard"] {
+                                    ui.label(egui::RichText::new(hint).small().color(theme::MUTED));
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.separator();
+                        // The statistics on the left, the target availability on the right.
+                        ui.columns(2, |columns| {
+                            self.statistics(&mut columns[0]);
+                            self.availability(&mut columns[1]);
+                        });
+                        ui.separator();
+                        self.quality_graphs(ui);
+                    });
             });
         egui::CentralPanel::default()
             .frame(
@@ -2773,6 +3056,124 @@ fn project_statistics(
     });
 }
 
+/// Title text of a dialog: always white, whatever the theme's text colors.
+fn dialog_title(text: &str) -> egui::RichText {
+    egui::RichText::new(text)
+        .strong()
+        .size(16.0)
+        .color(Color32::WHITE)
+}
+
+/// The marker of a discarded frame in the quality graphs.
+fn draw_cross(painter: &egui::Painter, center: Pos2) {
+    let stroke = egui::Stroke::new(1.8_f32, theme::DISCARDED_POINT);
+    let d = 3.5;
+    painter.line_segment(
+        [center + Vec2::new(-d, -d), center + Vec2::new(d, d)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + Vec2::new(-d, d), center + Vec2::new(d, -d)],
+        stroke,
+    );
+}
+
+/// Draws one frame-quality graph with the lines of `fields` and returns the
+/// frame a click selected.
+fn quality_graph(
+    ui: &mut egui::Ui,
+    graph: &model::QualityGraph,
+    fields: &[usize],
+    selected: Option<&Path>,
+) -> Option<PathBuf> {
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), QUALITY_GRAPH_HEIGHT),
+        Sense::click(),
+    );
+    let plot = rect.shrink(4.0);
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, theme::CANVAS);
+    painter.rect_stroke(
+        rect,
+        2.0,
+        egui::Stroke::new(1.0_f32, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let count = graph.points.len();
+    let x = |index: usize| {
+        if count < 2 {
+            plot.center().x
+        } else {
+            plot.left() + index as f32 / (count - 1) as f32 * plot.width()
+        }
+    };
+    if let Some(index) = graph
+        .points
+        .iter()
+        .position(|point| Some(point.path.as_path()) == selected)
+    {
+        painter.line_segment(
+            [
+                Pos2::new(x(index), plot.top()),
+                Pos2::new(x(index), plot.bottom()),
+            ],
+            egui::Stroke::new(1.5_f32, Color32::WHITE),
+        );
+    }
+    let ranges = graph.ranges();
+    for (position, &field) in fields.iter().enumerate() {
+        let dashed = position > 0;
+        let Some((low, high)) = ranges[field] else {
+            continue;
+        };
+        let color = theme::QUALITY_COLORS[field];
+        let y = |value: f64| {
+            if high > low {
+                plot.bottom() - ((value - low) / (high - low)) as f32 * plot.height()
+            } else {
+                plot.center().y
+            }
+        };
+        let positions: Vec<Option<Pos2>> = graph
+            .points
+            .iter()
+            .enumerate()
+            .map(|(index, point)| point.values[field].map(|value| Pos2::new(x(index), y(value))))
+            .collect();
+        let stroke = egui::Stroke::new(1.4_f32, color);
+        for pair in positions.windows(2) {
+            if let [Some(a), Some(b)] = pair {
+                if dashed {
+                    painter.extend(egui::Shape::dashed_line(&[*a, *b], stroke, 4.0, 3.0));
+                } else {
+                    painter.line_segment([*a, *b], stroke);
+                }
+            }
+        }
+        for (position, point) in positions.iter().zip(&graph.points) {
+            if let Some(position) = position {
+                if point.discarded {
+                    // A cross: discarded frames are recognisable by shape, not
+                    // only by color.
+                    draw_cross(&painter, *position);
+                } else {
+                    painter.circle_filled(*position, 1.6, color);
+                }
+            }
+        }
+    }
+    let position = response
+        .interact_pointer_pos()
+        .filter(|_| response.clicked())?;
+    let index = if count < 2 {
+        0
+    } else {
+        (((position.x - plot.left()) / plot.width() * (count - 1) as f32).round() as usize)
+            .min(count - 1)
+    };
+    graph.points.get(index).map(|point| point.path.clone())
+}
+
 /// The Filter / Duration / Frames table with its Total and Integration rows,
 /// as shown in the info panel and in Remote Open's project tree.
 fn statistics_grid(ui: &mut egui::Ui, id: &str, rows: &[model::OverviewRow]) {
@@ -2854,6 +3255,15 @@ fn default_reference(frames: &[model::Frame]) -> Option<PathBuf> {
             }
         })
         .map(|frame| frame.path.clone())
+}
+
+/// The filter a frame with the user's decision `own` is shown under when it
+/// is picked in a quality graph while the current filter hides it.
+fn filter_showing(own: Decision) -> Filter {
+    match own {
+        Decision::Discarded => Filter::Discarded,
+        Decision::Kept | Decision::New => Filter::NotDiscarded,
+    }
 }
 
 /// Filter preset for a newly loaded target: New while some previews have no
@@ -3530,6 +3940,21 @@ mod tests {
                 },
             ]
         };
+        // The datasources start collapsed; a click on a header expands it. A
+        // failed clone is always expanded, so its error is visible.
+        run(&mut app, vec![], 1.0);
+        let output = run(&mut app, vec![], 1.0);
+        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::epaint::Shape::Text(text) if text.galley.job.text == "M 31")));
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::epaint::Shape::Text(text) if text.galley.job.text.starts_with("Clone failed"))));
+        let broken = find(&output, "broken");
+        run(&mut app, click(broken), 1.0);
+        let output = run(&mut app, vec![], 1.0);
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::epaint::Shape::Text(text) if text.galley.job.text.starts_with("Clone failed"))));
+        let header = find(&output, "speedy");
+        run(&mut app, click(header), 1.0);
         let output = run(&mut app, vec![], 1.0);
         let row = find(&output, "M 31");
         run(&mut app, click(row), 1.0);
@@ -3557,6 +3982,16 @@ mod tests {
         assert_eq!(rows[0].state, CloneState::Listing);
         assert_eq!(rows[1].state, CloneState::Skipped);
         wait(&mut app);
+        // The tree remembers for the session: speedy is still expanded and the
+        // last picked project is still selected.
+        assert_eq!(
+            app.remote_tree.as_ref().unwrap().selected,
+            Some(remote::Project {
+                source: "speedy".into(),
+                name: "M 31".into()
+            })
+        );
+        run(&mut app, vec![], 1.0);
         let output = run(&mut app, vec![], 1.0);
         let row = find(&output, "Abell 85");
         run(&mut app, click(row), 1.0);
@@ -3597,6 +4032,7 @@ mod tests {
                 ..Default::default()
             })
         };
+        app.remote_memory.expanded = ["speedy", "vst"].map(String::from).into();
         let press = |app: &mut App, keys: &[Key]| {
             let events = keys
                 .iter()
@@ -3646,6 +4082,37 @@ mod tests {
             app.progress_dialog.as_ref().map(|d| d.title.as_str()),
             Some("Syncing speedy / Abell 85")
         );
+    }
+
+    #[test]
+    fn remote_tree_reopens_at_the_remembered_scroll_position() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        app.cache_root = Some(PathBuf::from("no-such-cache"));
+        let sources = vec![TreeSource {
+            name: "speedy".into(),
+            projects: Ok((0..40)
+                .map(|i| TreeProject {
+                    name: format!("Project {i:02}"),
+                    unprocessed: Ok(0),
+                })
+                .collect()),
+        }];
+        app.remote_memory.expanded = ["speedy".to_string()].into();
+        app.remote_memory.offset = 120.0;
+        app.remote_tree = Some(RemoteTree::open(sources, &app.remote_memory));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0));
+        for _ in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            );
+        }
+        assert!(app.remote_tree.is_some());
+        assert_eq!(app.remote_memory.offset, 120.0);
     }
 
     #[test]
@@ -3707,6 +4174,7 @@ mod tests {
             ],
             ..Default::default()
         });
+        app.remote_memory.expanded = ["speedy", "vst"].map(String::from).into();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0));
         let clock = std::cell::Cell::new(0.0);
         let render = |app: &mut App, events: Vec<egui::Event>| {
@@ -4214,10 +4682,11 @@ mod tests {
     }
 
     #[test]
-    fn target_availability_is_shown_below_the_statistics() {
+    fn info_panel_shows_frames_and_hints_then_statistics_beside_availability() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, test_options(None));
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0));
+        // Tall enough that the info panel does not need to scroll.
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 2000.0));
         let render = |app: &mut App| {
             let mut output = None;
             for _ in 0..3 {
@@ -4269,8 +4738,34 @@ mod tests {
                 .any(|(text, _)| text.starts_with("Highest after sunset")
                     || text.starts_with("Below"))
         );
-        assert!(integration.bottom() < heading.top());
-        assert!(heading.bottom() < caption.top() && caption.bottom() < hints.top());
+        // The frame count also names the date of the latest frame.
+        assert!(
+            texts
+                .iter()
+                .any(|(text, _)| text.ends_with("total · last frame 2026-11-30")),
+            "{texts:?}"
+        );
+        // Row 1: frame counts left, key hints right.
+        let frames = find(&texts, "FRAMES");
+        let up = find(&texts, "Up / Down  Review");
+        assert!(
+            hints.left() > frames.right() + 100.0,
+            "{hints:?} {frames:?}"
+        );
+        assert!((up.top() - frames.top()).abs() < 4.0, "{up:?} {frames:?}");
+        // Row 2: statistics left, target availability right, side by side.
+        let table = find(&texts, "Total");
+        let statistics = find(&texts, "NOT DISCARDED");
+        assert!(statistics.top() > hints.bottom());
+        assert!(heading.left() > table.right(), "{heading:?} {table:?}");
+        assert!(
+            (heading.top() - statistics.top()).abs() < 4.0,
+            "{heading:?} {statistics:?}"
+        );
+        assert!(heading.bottom() < caption.top());
+        // Below both: the frame-quality area.
+        let quality = find(&texts, "FRAME QUALITY");
+        assert!(integration.bottom() < quality.top() && caption.bottom() < quality.top());
         assert!(screen.contains_rect(hints), "{hints:?}");
         // The night is cached and reused for the same target.
         let night = app.night.clone().unwrap();
@@ -4398,6 +4893,267 @@ mod tests {
     }
 
     #[test]
+    fn unsaved_decisions_are_saved_automatically_after_a_minute_of_idle_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/speedy/Abell 85");
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "jpg") {
+                std::fs::copy(&path, temp.path().join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        app.user = Some("review-test".into());
+        app.config = None;
+        open_and_wait(&mut app, &ctx, temp.path());
+        let file = temp.path().join("status-review-test.json");
+        let frame = |app: &mut App| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
+        };
+        let wait = |app: &mut App| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                frame(app);
+                if !app.busy {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let ago = |seconds| std::time::Instant::now() - std::time::Duration::from_secs(seconds);
+        app.selected = Some(app.dataset.frames[0].path.clone());
+        app.decide(true, 0);
+        frame(&mut app);
+        assert!(app.dirty_since.is_some());
+        // Not yet a minute: nothing is written.
+        app.last_input = ago(10);
+        frame(&mut app);
+        assert!(!app.busy && !file.exists());
+        // A minute old, but the user just pressed a key: still waiting.
+        app.dirty_since = Some(ago(61));
+        app.last_input = std::time::Instant::now();
+        frame(&mut app);
+        assert!(!app.busy && !file.exists());
+        // A minute old and idle: saved, and the status line says so.
+        app.last_input = ago(5);
+        frame(&mut app);
+        assert!(app.busy);
+        wait(&mut app);
+        assert!(file.exists());
+        assert_eq!(app.activity, "Decisions saved automatically.");
+        assert!(app.dataset.statuses.values().all(|s| !s.dirty));
+        assert_eq!(app.dirty_since, None);
+        // A failing autosave (file changed on disk) is reported once and then
+        // paused until the next decision.
+        app.selected = Some(app.dataset.frames[1].path.clone());
+        app.decide(true, 0);
+        std::fs::write(&file, b"{}").unwrap();
+        frame(&mut app);
+        app.dirty_since = Some(ago(61));
+        app.last_input = ago(5);
+        let diagnostics = app.diagnostics.len();
+        frame(&mut app);
+        wait(&mut app);
+        assert!(app.autosave_paused);
+        assert_eq!(app.diagnostics.len(), diagnostics + 1);
+        assert!(app
+            .diagnostics
+            .last()
+            .unwrap()
+            .starts_with("Automatic save failed"));
+        frame(&mut app);
+        assert!(!app.busy, "no retry while paused");
+        assert_eq!(app.diagnostics.len(), diagnostics + 1);
+        app.decide(true, 0);
+        assert!(!app.autosave_paused);
+    }
+
+    #[test]
+    fn the_frames_area_keeps_its_height_when_decisions_are_saved() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/speedy/Abell 85");
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "jpg") {
+                std::fs::copy(&path, temp.path().join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        app.user = Some("review-test".into());
+        app.dataset =
+            cache::load(temp.path(), Some("review-test"), &AtomicBool::new(false)).unwrap();
+        app.selected = Some(app.dataset.frames[0].path.clone());
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0));
+        // Top of the statistics heading below the frames area.
+        let statistics_top = |app: &mut App| {
+            let mut top = None;
+            for _ in 0..2 {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| app.show(ctx),
+                );
+                top = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) if text.galley.job.text == "NOT DISCARDED" => {
+                        Some(text.pos.y)
+                    }
+                    _ => None,
+                });
+            }
+            top.unwrap()
+        };
+        let clean = statistics_top(&mut app);
+        app.decide(true, 0);
+        assert!(app.dataset.statuses.values().any(|s| s.dirty));
+        assert_eq!(statistics_top(&mut app), clean);
+        status::save(&mut app.dataset.statuses, Some("review-test")).unwrap();
+        assert_eq!(statistics_top(&mut app), clean);
+    }
+
+    #[test]
+    fn quality_graphs_show_only_the_selected_frames_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/vst/Collinder 69");
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "jpg") {
+                std::fs::copy(&path, temp.path().join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        app.user = Some("review-test".into());
+        app.dataset =
+            cache::load(temp.path(), Some("review-test"), &AtomicBool::new(false)).unwrap();
+        let of = |app: &App, filter: &str| -> Vec<PathBuf> {
+            app.dataset
+                .frames
+                .iter()
+                .filter(|f| f.text("FilterName") == filter)
+                .map(|f| f.path.clone())
+                .collect()
+        };
+        // Discard the later Oiii frame.
+        let oiii = of(&app, "Oiii");
+        let graph = model::quality_graphs(&app.dataset.frames, |f| f.text("FilterName") == "Oiii")
+            .remove(0);
+        let (earlier, later) = (graph.points[0].path.clone(), graph.points[1].path.clone());
+        assert_eq!(oiii.len(), 2);
+        app.selected = Some(later.clone());
+        app.decide(true, 0);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 2000.0));
+        let render = |app: &mut App, events: Vec<egui::Event>| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            );
+            let texts: Vec<(String, Rect)> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) => Some((
+                        text.galley.job.text.clone(),
+                        text.galley.rect.translate(text.pos.to_vec2()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            let plots = output
+                .shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(&shape.shape, egui::epaint::Shape::Rect(rect)
+                        if rect.fill == theme::CANVAS
+                            && (rect.rect.height() - QUALITY_GRAPH_HEIGHT).abs() < 0.5)
+                })
+                .count();
+            (texts, plots)
+        };
+        let shown = |app: &mut App| {
+            render(app, vec![]);
+            render(app, vec![])
+        };
+        let click = |app: &mut App, target: Pos2| {
+            render(
+                app,
+                vec![
+                    egui::Event::PointerMoved(target),
+                    egui::Event::PointerButton {
+                        pos: target,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                    egui::Event::PointerButton {
+                        pos: target,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        };
+        let has = |texts: &[(String, Rect)], wanted: &str| texts.iter().any(|(t, _)| t == wanted);
+        // No selection: a hint, no graphs.
+        app.set_filter(Filter::NotDiscarded);
+        app.selected = None;
+        let (texts, plots) = shown(&mut app);
+        assert!(has(
+            &texts,
+            "Select a frame to see the quality of its filter"
+        ));
+        assert_eq!(plots, 0);
+        // An R frame selected: only the two R graphs.
+        app.selected = Some(of(&app, "R")[0].clone());
+        let (texts, plots) = shown(&mut app);
+        assert!(has(&texts, "R 120s"));
+        assert!(!has(&texts, "Oiii 600s") && !has(&texts, "HaOiii 600s"));
+        assert_eq!(plots, 2);
+        for legend in ["Stars", "Eccentricity", "HFR", "Median", "discarded"] {
+            assert!(has(&texts, legend), "{legend}");
+        }
+        // The earlier Oiii frame selected: the Oiii graphs, with both frames.
+        app.selected = Some(earlier.clone());
+        let (texts, plots) = shown(&mut app);
+        assert!(has(&texts, "Oiii 600s") && !has(&texts, "R 120s"));
+        assert_eq!(plots, 2);
+        // Under Not discarded, picking the discarded later frame switches to
+        // Discarded and selects it there; nothing is pinned.
+        let label = texts.iter().find(|(t, _)| t == "Oiii 600s").unwrap().1;
+        click(
+            &mut app,
+            Pos2::new(
+                label.left() + INFO_PANEL_WIDTH - 40.0,
+                label.bottom() + 30.0,
+            ),
+        );
+        assert_eq!(app.selected.as_ref(), Some(&later));
+        assert_eq!(app.filter, Filter::Discarded);
+        assert!(app.pinned.is_empty());
+        // And back: picking the new earlier frame under Discarded switches to
+        // Not discarded.
+        let (texts, _) = shown(&mut app);
+        let label = texts.iter().find(|(t, _)| t == "Oiii 600s").unwrap().1;
+        click(
+            &mut app,
+            Pos2::new(label.left() + 10.0, label.bottom() + 30.0),
+        );
+        assert_eq!(app.selected.as_ref(), Some(&earlier));
+        assert_eq!(app.filter, Filter::NotDiscarded);
+        assert_eq!(filter_showing(Decision::Kept), Filter::NotDiscarded);
+        assert_eq!(filter_showing(Decision::New), Filter::NotDiscarded);
+    }
+
+    #[test]
     fn frame_statistics_follow_decisions_in_the_same_frame() {
         let temp = tempfile::tempdir().unwrap();
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/speedy/Abell 85");
@@ -4438,7 +5194,11 @@ mod tests {
                 let label = texts.iter().find(|(text, _)| text == name).unwrap().1;
                 texts
                     .iter()
-                    .filter(|(_, pos)| (pos.y - label.y).abs() < 2.0 && pos.x > label.x)
+                    .filter(|(_, pos)| {
+                        // Same table row; the panel's right-hand column (frame
+                        // count, key hints) is further right.
+                        (pos.y - label.y).abs() < 2.0 && pos.x > label.x && pos.x < label.x + 250.0
+                    })
                     .max_by(|a, b| a.1.x.total_cmp(&b.1.x))
                     .unwrap()
                     .0
@@ -4686,7 +5446,10 @@ mod tests {
             .path
             .clone();
         assert_eq!(app.reference, Some(best.clone()));
-        assert!(!app.align_stars);
+        // On by default; switched off here to capture the unaligned drawing.
+        assert!(app.align_stars);
+        app.align_stars = false;
+        app.alignments.clear();
         let other = app
             .dataset
             .frames
@@ -4726,8 +5489,8 @@ mod tests {
         wait(&mut app, &|app| {
             app.textures.iter().any(|t| t.path == other)
         });
+        // With alignment off the frame is drawn as stored, whatever is cached.
         let plain = corner(&mut app).unwrap();
-        assert!(app.alignments.is_empty());
         app.align_stars = true;
         wait(&mut app, &|app| app.alignments.contains_key(&other));
         let transform = app.alignments[&other].expect("NGC 2467 frames align");

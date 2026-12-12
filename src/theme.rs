@@ -15,6 +15,24 @@ pub const STRIPE: Color32 = Color32::from_rgb(25, 30, 38);
 
 /// Frame for the dark review panels (image table and frame info), matching the
 /// dark preview canvas with a subtle border.
+/// Line colors of the frame-quality graphs, in `model::QUALITY_FIELDS` order:
+/// ADUMedian, HFR, Eccentricity, DetectedStars. Okabe-Ito colors, which stay
+/// distinguishable with red-green color blindness; each graph pairs a blue or
+/// yellow line with an orange or purple one, and the second line is dashed.
+pub const QUALITY_COLORS: [Color32; 4] = [
+    Color32::from_rgb(204, 121, 167), // reddish purple
+    Color32::from_rgb(240, 228, 66),  // yellow
+    Color32::from_rgb(230, 159, 0),   // orange
+    Color32::from_rgb(86, 180, 233),  // sky blue
+];
+/// Discarded frames in the frame-quality graphs: a cross, recognisable by its
+/// shape, in Okabe-Ito vermillion.
+pub const DISCARDED_POINT: Color32 = Color32::from_rgb(213, 94, 0);
+
+/// Selected row of the image table: a dark neutral grey, so the green ✔ and
+/// red ✖ status symbols stay readable on it.
+pub const TABLE_SELECTION: Color32 = Color32::from_rgb(56, 60, 66);
+
 /// Text of finished (fully decided) rows in dark lists, clearly dimmer than
 /// the white rows that still need work.
 pub const DONE_TEXT: Color32 = Color32::from_rgb(105, 115, 130);
@@ -26,6 +44,18 @@ pub fn dark_dialog() -> egui::Frame {
         .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(6)
         .inner_margin(egui::Margin::same(14))
+}
+
+/// Brighter button frames and texts inside dialogs, which sit on the dark
+/// dialog background where the theme's default button colors are too dark.
+pub fn dialog_widgets(ui: &mut egui::Ui) {
+    let widgets = &mut ui.visuals_mut().widgets;
+    widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(236, 241, 247));
+    widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(112, 128, 148));
+    widgets.hovered.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
+    widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
+    widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
 }
 
 pub fn dark_panel() -> egui::Frame {

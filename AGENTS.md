@@ -33,8 +33,8 @@ All code lives in `src/`. Put new code in the module that owns the responsibilit
 | Module | Responsibility |
 |---|---|
 | `main.rs` | Parses the command line (`parse_args` into `app::Options`) and starts eframe (1280x900 window). `#![forbid(unsafe_code)]`. |
-| `app.rs` | `App` state, egui layout (toolbar, preview canvas, info panel with frame statistics and target availability, table, filter row, status bar, dialogs: progress modal for open and sync, Remote Open's clone dialog and project tree with `project_row` and its statistics area `project_statistics`, delete confirmation `delete_dialog_ui` with `remaining_after_delete`; actions `PrepareDelete`/`Delete`), keyboard handling, filter handling (`set_filter`, `pinned`, `preset_filter`), background `Action`/`Event` plumbing (`ProgressDialog`), Remote Open session memory (`cloned`), star alignment state and drawing (`reference`, `alignments`, `default_reference`, `draw_preview`; decode-worker `ImageRequest`/`StarCache`), texture cache, zoom geometry (`image_rect`, `preview_viewport`), canvas color (`canvas_fill`), headless GUI tests. |
-| `model.rs` | `FIELDS` (34 metadata fields), `COLUMNS` (14 table columns), `Decision`, `Orientation`, `Frame` (with `original`, the linked FITS file), `Filter`, `status_key`, `overview`/`overview_by`/`OverviewRow`, `integration_seconds`, `hours_minutes`, value display rules. |
+| `app.rs` | `App` state, egui layout (toolbar, preview canvas, info panel with frame statistics, target availability and frame-quality graphs (`quality_graphs`, `quality_graph`, `QUALITY_PANELS`), table, filter row, status bar, dialogs: progress modal for open and sync, Remote Open's clone dialog and project tree with `project_row` and its statistics area `project_statistics`, delete confirmation `delete_dialog_ui` with `remaining_after_delete`; actions `PrepareDelete`/`Delete`), keyboard handling, filter handling (`set_filter`, `pinned`, `preset_filter`), background `Action`/`Event` plumbing (`ProgressDialog`), Remote Open session memory (`cloned`), star alignment state and drawing (`reference`, `alignments`, `default_reference`, `draw_preview`; decode-worker `ImageRequest`/`StarCache`), texture cache, zoom geometry (`image_rect`, `preview_viewport`), canvas color (`canvas_fill`), headless GUI tests. |
+| `model.rs` | `FIELDS` (34 metadata fields), `COLUMNS` (14 table columns), `Decision`, `Orientation`, `Frame` (with `original`, the linked FITS file), `Filter`, `status_key`, `overview`/`overview_by`/`OverviewRow`, `quality_graphs`/`QualityGraph`/`QUALITY_FIELDS`, `integration_seconds`, `hours_minutes`, value display rules. |
 | `align.rs` | Star alignment without egui: star detection on a half-size grey preview (`detect_stars`, `Star`), triangle matching and rigid fit (`align`, `Transform`). |
 | `cache.rs` | Recursive JPEG/FITS discovery, single-target (`Target`: Alias + Object) loading, JPEG COM JSON metadata parsing and completeness check (`has_all_fields`), dataset loading from one or more directories with progress (`load_with_progress`), sorting, FITS preview completeness check (`incomplete_previews`), unprocessed-preview count for Remote Open (`unprocessed_previews`), FITS-original links for Delete (`link_originals`), bounded JPEG decoding with orientation. |
 | `status.rs` | Per-project `status-<user>.json` load/set/save, removal of `OBSOLETE_FIELDS` on save, other-reviewer aggregation, dirty tracking, external-change detection, decision count (`decision_count`). |
@@ -42,7 +42,7 @@ All code lives in `src/`. Put new code in the module that owns the responsibilit
 | `process.rs` | Helper executable lookup, `createImageCache --detect-alias-object` (`detect_alias_object`, `ProjectDir`), owned child process execution with output pumping, bounded output, cancellation, rclone progress parsing. |
 | `remote.rs` | rclone remote path joining, Remote Open's parallel clone (`clone_datasources`, `clone_args`, project listing with `lsjson`), `copy` argument construction, four-phase sync. |
 | `sky.rs` | Target-availability astronomy without egui: angle parsing (`parse_angle`), estimated site time zone (`estimated_utc_offset`), tonight's target/Sun/Moon altitudes (`tonight`, `Night`, `Place`), twilight classes (`Light`). |
-| `theme.rs` | Dark theme, colors (`ACCENT`, `MUTED`, `WARNING`, `STRIPE`, `CANVAS`, `DISCARDED_CANVAS`, `DONE_TEXT`) and the `dark_panel()` and `dark_dialog()` frames. |
+| `theme.rs` | Dark theme, colors (`ACCENT`, `MUTED`, `WARNING`, `STRIPE`, `CANVAS`, `DISCARDED_CANVAS`, `DONE_TEXT`, `QUALITY_COLORS`, `DISCARDED_POINT`, `TABLE_SELECTION`), the `dark_panel()` and `dark_dialog()` frames, and `dialog_widgets()` (brighter button text and frames inside dialogs). |
 
 `build.rs` and `build-all.sh` support release builds (see Build and verification);
 `tools/third_party_notices.py` (Python standard library only) writes the
@@ -92,6 +92,11 @@ third-party license texts for releases, with standard texts in `tools/licenses/`
     on egui's focus memory. The table's focus widget is re-requested as needed.
     Shift is ignored; Ctrl/Alt/Cmd combinations are not review keys.
 - Use egui layouts and widgets rather than Qt `.ui` files or a web frontend.
+- Dialog titles (modal dialogs and egui windows) are always white
+  (`dialog_title`), independent of the theme's text colors. Every dialog
+  calls `theme::dialog_widgets` first, so its buttons have light text
+  (236,241,247) and a visible frame (112,128,148), white text and an accent
+  frame on hover; the toolbar keeps the normal theme.
 - Use a cohesive dark desktop theme with blue accents, subtle panel borders,
   grouped wrapping toolbar actions, a dark preview canvas, and readable compact
   table rows. The image table and the info panel use `theme::dark_panel()`
@@ -198,25 +203,36 @@ third-party license texts for releases, with standard texts in `tools/licenses/`
   panel, a filter selector, an overview, and the image table.
 - Window layout, top to bottom:
   1. Toolbar.
-  2. The image canvas (left) beside a fixed-width (209 px, `INFO_PANEL_WIDTH`)
+  2. The image canvas (left) beside a fixed-width (550 px, `INFO_PANEL_WIDTH`)
      right-hand info panel. The canvas has no header row and no top or bottom
      margin (12 px left and right); the image starts directly below the
-     toolbar and reaches the table. The info panel shows the FRAMES label,
-     "n visible / m total", an "Unsaved decisions" note when decisions are
-     dirty, the frame statistics (see the overview rule below), the "Target
-     availability" graph (see below), and the Up/Down and X key hints.
+     toolbar and reaches the table. The info panel, top to bottom: the
+     FRAMES label, "n visible / m total · last frame YYYY-MM-DD" (the date
+     part of the latest `ExposureStart` of all loaded frames,
+     `model::last_exposure_date`; omitted when no frame has a date) and an
+     "Unsaved decisions" note (always laid out, invisible when everything
+     is saved, so the area keeps its height)
+     when decisions are dirty on the left, with the Up/Down and X key hints
+     on the right; then the frame statistics (see the overview rule below)
+     on the left beside the "Target availability" graph on the right (two
+     equal columns); then the frame-quality graphs (see below). The whole
+     panel scrolls as one area when the window is too low (the statistics
+     table additionally scrolls after about eight rows).
   3. The image table, spanning the full window width.
   4. The filter row, directly below the table.
   5. A single-line status bar: busy spinner and activity text.
 - The table panel is not resizable and always shows exactly 5 body rows. With
   fewer visible frames, empty placeholder rows keep the height stable,
   including when nothing is loaded; with more, the table scrolls. Only the
-  selected row is highlighted; there is no row-hover highlight.
+  selected row is highlighted, in a dark neutral grey
+  (`theme::TABLE_SELECTION`) with white text, so the green ✔ and red ✖
+  status symbols stay readable; there is no row-hover highlight.
 - Keep the specified order of the 12 metadata columns followed by the two
   reviewer-status columns.
 - Select whole rows. Maintain selection by a stable internal image identity,
   not a visible row number or formatted table text. Use deterministic initial
-  ordering by Object, FilterName and ExposureStart.
+  ordering by FilterName, then numeric Duration (missing durations last),
+  then ExposureStart (the stored string).
 - Offer All (default), New, Discarded, Not discarded (kept plus new), and
   Discarded by others filters. New means no current-user status entry. Other
   reviewers' decisions do not change the current user's decision. Highlight
@@ -251,11 +267,39 @@ third-party license texts for releases, with standard texts in `tools/licenses/`
   shown as `hh:mm`, rounded to the nearest minute, hours not wrapped at 24.
   The table is shown at 14 pt (`STATISTICS_FONT_SIZE`); filter names,
   durations and counts are white and strong. Rows are sorted by filter, then numerically by duration (missing
-  durations last); whole seconds display without decimals (`600s`). Groups
-  whose frames are all discarded remain listed with 0. It scrolls when long.
+  durations last); whole seconds display without decimals (`600s`). In the
+  info panel, groups whose frames are all discarded are left out (Total and
+  Integration are unchanged); Remote Open's project statistics and the
+  delete dialog's "remaining after deletion" table still list them with 0.
   It is computed from current decisions on every repaint, so it changes in
   the same frame as an X/Up/Down decision.
-- "Target availability", below the statistics in the info panel, plots
+- "FRAME QUALITY", below the statistics and the target availability in the
+  info panel, shows only the filter and exposure time of the
+  selected frame (for example the L 300s frames while an L 300s frame is
+  selected); no other groups are shown. Without a selection it says "Select
+  a frame to see the quality of its filter".
+  - Two graphs, each 90 px high (`QUALITY_GRAPH_HEIGHT`, `QUALITY_PANELS`):
+    first DetectedStars and Eccentricity, then HFR and ADUMedian, labelled
+    like the statistics row ("Oiii 600s"). Colors must stay distinguishable
+    with red-green color blindness: Okabe-Ito colors (`theme::QUALITY_COLORS`;
+    stars sky blue, eccentricity orange, HFR yellow, median reddish purple),
+    and the second line of each graph is dashed. A legend with drawn line
+    samples (the bundled fonts have no line or cross symbols) names the four
+    lines in this order (`model::QUALITY_FIELDS`) and the discard marker.
+  - All frames of that group, whatever the table filter, evenly spaced in
+    `ExposureStart` order (ties by path). Each line is scaled to its own
+    minimum and maximum within the group (equal values: middle); no axis
+    numbers. Missing values leave gaps.
+  - Discarded frames are crosses (`draw_cross`, vermillion
+    `theme::DISCARDED_POINT`), recognisable by shape; the selected frame is a
+    white vertical line in both graphs.
+  - A click selects the nearest frame. If the current table filter (including
+    pinned frames) already shows it, the filter stays; otherwise the filter
+    switches to the one that shows it (`filter_showing`): Discarded for a
+    frame discarded by the current user, Not discarded for a kept or new one.
+    A picked frame is never pinned into a list it does not belong to.
+    Computed from the loaded frames on every repaint (no file or pixel work).
+- "Target availability", to the right of the statistics in the info panel, plots
   tonight's altitude (0–90°) of the loaded target (accent blue) and of the
   Moon (grey) over twilight shading (day; civil, nautical, astronomical
   twilight at Sun altitudes -0.833°, -6°, -12°, -18°; night), with grid
@@ -276,8 +320,8 @@ third-party license texts for releases, with standard texts in `tools/licenses/`
     used as given, no precession, no refraction, no horizon profile). The
     night is computed once per target and night and cached; the UI repaints
     once a minute to move the marker and roll over to the next night.
-- Star alignment ("Align stars" checkbox in the toolbar, off at start, not
-  remembered between runs):
+- Star alignment ("Align stars" checkbox in the toolbar, label in white, on
+  at start, not remembered between runs):
   - Reference frame: after every load of a different target, the frame not
     discarded by the current user with the most `DetectedStars`, then the
     lowest `HFR` (frames without the values last; `default_reference`). It is
@@ -379,7 +423,8 @@ request.
 - A preview is supported only if its COM JSON object contains `Object`,
   `FilterName`, and `ExposureStart`. Missing fields among the 34 known ones
   are filled with `null`; unknown extra fields are kept.
-- After sorting by Object, FilterName, ExposureStart, ties break by path.
+- After sorting by FilterName, Duration and ExposureStart, ties break by path.
+  A load holds one target, so Object is not a sort key.
 - The OS cache root is `directories::ProjectDirs::from("", "", "rBlink")`'s
   cache directory. **Sync all** only operates on datasource directories
   below it, not on arbitrary opened directories.
@@ -488,7 +533,10 @@ request.
   report that persistence is ambiguous; never silently overwrite one.
 - An absent entry is New. An existing `"status": "\u2714"` is Kept; any other
   existing status value is Discarded, per the compatibility rule above. Write
-  kept as `"\u2714"` and discarded as `"\u2718"`. Do not write unreviewed
+  kept as `"\u2714"` and discarded as `"\u2718"` (`Decision::symbol`). The
+  table shows ✔ and, because the bundled fonts lack U+2718, ✖ U+2716
+  (`Decision::display`); use only characters the bundled fonts contain in
+  the UI. Do not write unreviewed
   images as empty-status entries, which would reload as discarded.
 - Read every project's `status-*.json`. Aggregate other reviewers read-only:
   any discard wins, otherwise any keep wins, otherwise no other decision.
@@ -520,6 +568,16 @@ request.
   closing. A save error keeps decisions dirty and is shown to the user; do not
   silently switch or close and lose work. Invalid status JSON is reported and
   must not be overwritten as if it were an empty file.
+- Autosave (`App::autosave`): unsaved decisions are saved with the normal
+  Save operation once they have been unsaved for 60 s (`AUTOSAVE_AFTER`)
+  and the user has not pressed a key or clicked for 2 s (`AUTOSAVE_IDLE`),
+  so a crash or a killed process loses at most about a minute of work. It
+  waits while an operation runs or a dialog is open (reload/close prompt,
+  folder dialog, Remote Open tree, delete confirmation). The status line says
+  "Decisions saved automatically.". A failed autosave is reported once in
+  Diagnostics ("Automatic save failed; decisions are still unsaved: …") and
+  pauses autosave until the next decision or a successful save, so the error
+  is not repeated every minute; the decisions stay unsaved.
 
 
 ### Remote Open
@@ -555,7 +613,7 @@ project (`Action::RemoteOpen`, one background operation):
    lower it. An unreadable status file shows "?" with the error as hover
    text.
 5. **Project tree** (modal "Remote projects"): one collapsible node per
-   enabled datasource (open by default, its name in white), with one row per remote project
+   enabled datasource (its name in white), with one row per remote project
    (local-only projects are not listed): name on the left, unprocessed count
    on the right. Rows with unprocessed previews are bold and white
    (egui's default fonts have no bold face, so the text is drawn twice with
@@ -574,6 +632,14 @@ project (`Action::RemoteOpen`, one background operation):
    tree like Cancel. These keys are consumed by the tree, and egui's
    directional focus navigation is cancelled so focus cannot jump to the
    buttons. The tree keeps a fixed height (`REMOTE_TREE_HEIGHT`).
+   Session memory (`App::remote_memory`, `RemoteTreeMemory`): every
+   datasource is collapsed the first time the tree opens; a click on its
+   header expands or collapses it. Expanded datasources, the selected
+   project and the scroll position are kept for the rest of the session
+   (not written to any file), so the next Remote Open shows the tree as it
+   was left. A remembered selection is dropped when that project is no
+   longer listed. A datasource whose clone failed is always expanded and
+   its header click does nothing, so the error stays visible.
 6. **Project statistics.** Below the tree, a fixed-height area shows the
    statistics of the selected project (click only, not hover), as in the
    main info panel: a "<datasource> / <project>" heading, "n new (without
@@ -889,6 +955,11 @@ metadata in JPEG comment (COM) segments:
   results from a cancelled project load cannot update the newly opened project.
 - Transfer tests assert the direction and include/exclude rules of every phase,
   current-user-only upload, and protection against overwriting dirty decisions.
+- The info-panel statistics omit groups without not-discarded frames. The
+  quality graphs show only the selected frame's filter and exposure time, in
+  two graphs (stars and eccentricity; HFR and median) with all its frames,
+  discarded ones marked; a click on a frame the filter hides switches to
+  Discarded or Not discarded and selects it.
 - Star alignment recovers synthetic shifts and rotations, rejects unrelated
   and rescaled star fields, aligns the supplied NGC 2467 frames, and draws an
   aligned frame moved by its transform; a frame is its own reference with
@@ -931,11 +1002,18 @@ Manually verify image
 viewing, keyboard focus, table navigation, and responsive background progress
 after GUI behavior changes.
 
+**Restarting a running rBlink:** never stop a running instance by killing it
+(`pkill`, `kill`, force quit): that skips the save on close and loses every
+unsaved decision since the last (auto)save. Before rebuilding and starting
+rBlink again, check whether it is running (`pgrep -fl rblink`); if it is, ask
+the user to close its window normally (which saves decisions) and only start
+the new build after it has exited, with the same arguments as before.
+
 ### Releases
 
 The repository is `git@github.com:michael-ring/rBlink.git` (public); releases
-are published with the GitHub CLI (`gh`). The current version is 1.0.1
-(`Cargo.toml`, tag `v1.0.1`). A release is made like this:
+are published with the GitHub CLI (`gh`). The current version is 1.1.0
+(`Cargo.toml`, tag `v1.1.0`). A release is made like this:
 
 1. Set `version` in `Cargo.toml` and let a build update `Cargo.lock`
    (`build-all.sh` builds with `--locked`).

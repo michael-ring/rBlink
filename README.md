@@ -37,16 +37,24 @@ The window, top to bottom:
 - **Preview** on the left. Click it to toggle fit and 1:1 (one JPEG pixel per
   logical display point; in 1:1 50 points stay free left and right). The
   background turns red when you discarded the selected frame. Frames with
-  `PierSide` East are shown rotated by 180°. With **Align stars** on, each
+  `PierSide` East are shown rotated by 180°. With **Align stars** on (the
+  default), each
   frame is shifted and rotated so its stars sit on the reference frame's
   stars (by default the not-discarded frame with the most detected stars;
   **Set as reference** picks the selected one). Pixels without data turn
   black; frames that cannot be matched are shown as they are.
-- **Info panel** on the right: frame counts, unsaved-decisions note,
-  **NOT DISCARDED** statistics per filter and exposure time with Total and
-  Integration (hh:mm), and **Target availability**: tonight's altitude of the
-  target and the Moon at the site, with twilight shading, in site time
-  estimated from the longitude.
+- **Info panel** on the right, top to bottom: frame counts and the
+  unsaved-decisions note, with the key hints beside them; **NOT DISCARDED**
+  statistics per filter and exposure time with Total and Integration
+  (hh:mm; groups whose frames are all discarded are left out), with **Target
+  availability** beside them: tonight's altitude of the target and the Moon
+  at the site, with twilight shading, in site time estimated from the
+  longitude; and **Frame quality**: two graphs for the selected frame's
+  filter and exposure time, star count with eccentricity and HFR with
+  ADUMedian, over all frames of that group in exposure order, each line
+  scaled to its own range, in colors chosen for red-green color blindness
+  with the second line dashed (discarded frames are crosses, the selected frame
+  is marked, a click selects a frame and switches the filter if needed).
 - **Table** with exactly 5 rows: 12 metadata columns plus your status and
   the other reviewers' status. Own discards are red, discards by others
   light red.
@@ -68,7 +76,9 @@ a frame from the list; the list is recalculated only when you pick a filter
 immediately.
 
 Decisions are saved with **Save decisions**, before every other operation
-except Reload, and on exit, in each project's `status-<username>.json`. Other
+except Reload, on exit, and automatically about a minute after the last
+unsaved decision once you pause for two seconds, in each project's
+`status-<username>.json`. Other
 reviewers' decisions are read-only. A status file that changed on disk since
 it was loaded is not overwritten; reload first. Saving also removes the
 obsolete `statusothers` and `startrails` fields written by older versions;
@@ -115,7 +125,10 @@ For each name it searches beside rBlink first, then on `PATH`.
   decided yet (bold when there are some). Clicking a project shows its
   statistics below the tree; Up/Down move the selection. Double-click a
   project, press Enter, or select it and press OK to sync and open it;
-  Escape or Cancel closes the tree.
+  Escape or Cancel closes the tree. The datasources start collapsed; until
+  you quit rBlink, the tree reopens with the same datasources expanded, the
+  same project selected and the same scroll position. A datasource that
+  failed to clone is always expanded so its error stays visible.
 - **Sync all / Sync project:** four steps: upload previews that are missing
   remotely or differ in size (replacing the remote copy), upload only your
   own status file, download missing previews, download the status files.

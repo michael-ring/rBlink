@@ -299,13 +299,17 @@ pub fn load_with_progress(
             dataset.skipped
         ));
     }
-    dataset.frames.sort_by_cached_key(|f| {
-        (
-            f.text("Object"),
-            f.text("FilterName"),
-            f.text("ExposureStart"),
-            f.path.clone(),
-        )
+    // Grid order: filter, then exposure time (numerically, missing last), then
+    // exposure start; ties by path. A load holds one object, so it needs no key.
+    dataset.frames.sort_by(|a, b| {
+        a.text("FilterName")
+            .cmp(&b.text("FilterName"))
+            .then_with(|| match (a.number("Duration"), b.number("Duration")) {
+                (Some(x), Some(y)) => x.total_cmp(&y),
+                (x, y) => y.is_some().cmp(&x.is_some()),
+            })
+            .then_with(|| a.text("ExposureStart").cmp(&b.text("ExposureStart")))
+            .then_with(|| a.path.cmp(&b.path))
     });
     dataset.statuses = status::load(&mut dataset.frames, user, &mut dataset.diagnostics);
     Ok(dataset)
@@ -686,6 +690,41 @@ mod tests {
             diagnostics[0].contains("2 FITS files share its name"),
             "{diagnostics:?}"
         );
+    }
+
+    #[test]
+    fn frames_are_ordered_by_filter_then_duration_then_exposure_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test/speedy/Abell 85/ATR2600M_Lacerta FN1506c_Sii_100_600.00_2025-12-07_22-50-44_0.00°C_High Conversion Gain.jpg");
+        for (name, filter, duration, start) in [
+            ("a.jpg", "Sii", json_number(600.0), "2025-12-07 23:00:00"),
+            ("b.jpg", "Ha", json_number(600.0), "2025-12-07 22:00:00"),
+            ("c.jpg", "Sii", json_number(60.0), "2025-12-08 01:00:00"),
+            ("d.jpg", "Sii", json_number(600.0), "2025-12-07 21:00:00"),
+            ("e.jpg", "Sii", Value::Null, "2025-12-07 20:00:00"),
+            ("f.jpg", "Ha", json_number(1200.0), "2025-12-07 19:00:00"),
+        ] {
+            let mut data = Value::Object(metadata(&fixture).unwrap());
+            data["FilterName"] = filter.into();
+            data["Duration"] = duration;
+            data["ExposureStart"] = start.into();
+            retag(&fixture, &temp.path().join(name), &data);
+        }
+        let dataset = load(temp.path(), None, &AtomicBool::new(false)).unwrap();
+        let names: Vec<_> = dataset
+            .frames
+            .iter()
+            .map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["b.jpg", "f.jpg", "c.jpg", "d.jpg", "a.jpg", "e.jpg"]
+        );
+    }
+
+    fn json_number(value: f64) -> Value {
+        serde_json::json!(value)
     }
 
     #[test]
