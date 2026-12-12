@@ -38,15 +38,22 @@ All code lives in `src/`. Put new code in the module that owns the responsibilit
 | `align.rs` | Star alignment without egui: star detection on a half-size grey preview (`detect_stars`, `Star`), triangle matching and rigid fit (`align`, `Transform`). |
 | `cache.rs` | Recursive JPEG/FITS discovery, single-target (`Target`: Alias + Object) loading, JPEG COM JSON metadata parsing and completeness check (`has_all_fields`), dataset loading from one or more directories with progress (`load_with_progress`), sorting, FITS preview completeness check (`incomplete_previews`), unprocessed-preview count for Remote Open (`unprocessed_previews`), FITS-original links for Delete (`link_originals`), bounded JPEG decoding with orientation. |
 | `status.rs` | Per-project `status-<user>.json` load/set/save, removal of `OBSOLETE_FIELDS` on save, other-reviewer aggregation, dirty tracking, external-change detection, decision count (`decision_count`). |
-| `config.rs` | `rBlink.json` lookup (`locate`) and loading, filename-component validation, OS username, atomic writes, `lastUsedLocalDir` update. |
+| `config.rs` | `rBlink.json` lookup (`locate`, including the per-user directory `user_dir`) and loading, first-start copy of the shipped samples (`install_samples`), filename-component validation, OS username, atomic writes, `lastUsedLocalDir` update. |
 | `process.rs` | Helper executable lookup, `createImageCache --detect-alias-object` (`detect_alias_object`, `ProjectDir`), owned child process execution with output pumping, bounded output, cancellation, rclone progress parsing. |
 | `remote.rs` | rclone remote path joining, Remote Open's parallel clone (`clone_datasources`, `clone_args`, project listing with `lsjson`), `copy` argument construction, four-phase sync. |
 | `sky.rs` | Target-availability astronomy without egui: angle parsing (`parse_angle`), estimated site time zone (`estimated_utc_offset`), tonight's target/Sun/Moon altitudes (`tonight`, `Night`, `Place`), twilight classes (`Light`). |
 | `theme.rs` | Dark theme, colors (`ACCENT`, `MUTED`, `WARNING`, `STRIPE`, `CANVAS`, `DISCARDED_CANVAS`, `DONE_TEXT`, `QUALITY_COLORS`, `DISCARDED_POINT`, `TABLE_SELECTION`), the `dark_panel()` and `dark_dialog()` frames, and `dialog_widgets()` (brighter button text and frames inside dialogs). |
 
 `build.rs` and `build-all.sh` support release builds (see Build and verification);
-`tools/third_party_notices.py` (Python standard library only) writes the
-third-party license texts for releases, with standard texts in `tools/licenses/`.
+on Windows targets `build.rs` embeds the icon and version information
+(`zig rc`). `package-all.sh` turns the built binaries into the release
+packages (see Releases), using `packaging/macos/Info.plist` and
+`packaging/windows/rblink.nsi`. `assets/` holds the icon (`rBlink-1024.png`,
+`rBlink.icns`, `rBlink.ico`, the raw window icon `rBlink-256.rgba`), drawn and
+converted by `tools/make_icons.sh` (ImageMagick). `tools/third_party_notices.py`
+(Python standard library only) writes the third-party license texts for
+releases, with standard texts in `tools/licenses/`; `--program` and `--text`
+add the bundled createImageCache and rclone.
 
 ## GUI framework and architecture
 
@@ -217,7 +224,10 @@ third-party license texts for releases, with standard texts in `tools/licenses/`
      on the left beside the "Target availability" graph on the right (two
      equal columns); then the frame-quality graphs (see below). The whole
      panel scrolls as one area when the window is too low (the statistics
-     table additionally scrolls after about eight rows).
+     table additionally scrolls after 14 filter rows, `INFO_STATISTICS_ROWS`,
+     plus header, Total and Integration; its height comes from
+     `statistics_line_height`, the grid's real row height, which egui makes at
+     least `interact_size.y`; with fewer rows it is shorter).
   3. The image table, spanning the full window width.
   4. The filter row, directly below the table.
   5. A single-line status bar: busy spinner and activity text.
@@ -512,8 +522,21 @@ request.
 ### Configuration and status persistence
 
 - Read `rBlink.json` from the application executable's directory, or else the
-  directory above it, or else the one above that (first existing file wins;
-  `config::locate`). Do not resolve it relative to an arbitrary working
+  directory above it, or else the one above that, or else the per-user
+  configuration directory (`config::user_dir`: `~/Library/Application
+  Support/rBlink` on macOS, `%APPDATA%\rBlink` on Windows, `~/.config/rBlink`
+  on Linux) (first existing file wins; `config::locate`). The per-user
+  directory is for installed copies (app bundle, Windows installer), whose
+  own directory must not hold user files.
+- First start of an installed copy (`config::install_samples`, at startup
+  before the lookup): when no `rBlink.json` is found, `rBlink.json.sample`
+  from beside the executable or from `Contents/Resources` of the app bundle
+  is copied to the per-user `rBlink.json`; likewise
+  `createImageCache.json.sample` to createImageCache's per-user
+  `createImageCache.json` when no `createImageCache.json` is beside the
+  executable or up to two directories above it. Existing files are never
+  overwritten, nothing is copied without a sample, and each copy is reported
+  in Diagnostics ("Created … It contains placeholders; edit it …"). Do not resolve it relative to an arbitrary working
   directory. Updates such as `lastUsedLocalDir` are written back to the file
   that was found. On missing/invalid config, add a diagnostic at startup
   (shown in the status bar, Diagnostics button highlighted) with the searched
@@ -645,8 +668,12 @@ project (`Action::RemoteOpen`, one background operation):
    main info panel: a "<datasource> / <project>" heading, "n new (without
    your decision)", and the Filter / Duration / Frames table with Total and
    Integration (`statistics_grid`, shared with the info panel). It has room
-   for the header, 8 filter rows (`PROJECT_STATISTICS_ROWS`), Total and
-   Integration; longer tables scroll inside it. The area never changes height.
+   for the header, 14 filter rows (`PROJECT_STATISTICS_ROWS`), Total and
+   Integration; longer tables scroll inside it. The area never changes height
+   while the window keeps its size. On a window too low for the whole dialog
+   (for example the default 900 px), the area is limited so the dialog keeps
+   `REMOTE_DIALOG_SCREEN_GAP` from the window edges and OK/Cancel stay
+   visible; fewer rows then show before scrolling.
    - The numbers come from loading the project like Open does (single-target
      rule, status rules), on a dedicated statistics thread with a single-slot
      request channel, never on the UI thread and never on the operation
@@ -992,6 +1019,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo build --release
 ./build-all.sh                 # macOS arm64/x86_64, Linux x86_64, Windows x86_64
+./package-all.sh               # DMG, Windows installer, Linux archive in dist/pkg/
 ```
 
 Run the smallest relevant test set while iterating, then the baseline checks
@@ -1012,29 +1040,42 @@ the new build after it has exited, with the same arguments as before.
 ### Releases
 
 The repository is `git@github.com:michael-ring/rBlink.git` (public); releases
-are published with the GitHub CLI (`gh`). The current version is 1.1.0
-(`Cargo.toml`, tag `v1.1.0`). A release is made like this:
+are published with the GitHub CLI (`gh`). The current version is 1.2.0
+(`Cargo.toml`, tag `v1.2.0`). A release is made like this:
 
 1. Set `version` in `Cargo.toml` and let a build update `Cargo.lock`
    (`build-all.sh` builds with `--locked`).
 2. Run the baseline checks above.
 3. Empty `dist/` (only with the user's consent; `build-all.sh` never deletes)
    and run `./build-all.sh`.
-4. Package one archive per platform, each with a folder
-   `rblink-<version>-<platform>/` containing `rblink` (`rblink.exe` on
-   Windows), `README.md`, `License.md`, `rBlink.json.sample` and
-   `THIRD-PARTY-NOTICES.txt` (written by `build-all.sh` through
-   `tools/third_party_notices.py`; the build fails if a crate's license text
-   is missing):
-   `rblink-<version>-macos-arm64.zip`, `-macos-x86_64.zip`,
-   `-linux-x86_64.tar.gz`, `-windows-x86_64.zip`, plus `SHA256SUMS.txt`
-   (`shasum -a 256`). Put them in `dist/pkg/`.
+4. Run `./package-all.sh` (needs `makensis`: `brew install makensis`). It
+   downloads the bundled helpers at pinned versions with pinned SHA-256 sums
+   (createImageCache release archives and source from GitHub, rclone from
+   downloads.rclone.org and its `COPYING`; cached in `target/helpers/`; to
+   update a helper, change its version and sums at the top of the script),
+   writes `THIRD-PARTY-NOTICES.txt` for rBlink, createImageCache and rclone,
+   and creates in `dist/pkg/`:
+   - `rblink-<version>-macos-universal.dmg`: `rBlink.app` (bundle id
+     `org.michael-ring.rblink`; universal `rblink`, `createImageCache` and
+     `rclone` in `Contents/MacOS`, icon, samples and documentation in
+     `Contents/Resources`; ad-hoc signed, not notarized) and an
+     Applications link;
+   - `rblink-<version>-windows-x86_64-setup.exe`: NSIS installer, per user
+     into `%LOCALAPPDATA%\Programs\rBlink` without administrator rights,
+     Start-menu shortcut, optional desktop shortcut, uninstaller and
+     "Apps & features" entry; the uninstaller keeps the user's configuration;
+   - `rblink-<version>-linux-x86_64.tar.gz`: folder with `rblink`,
+     `createImageCache`, `rclone`, both samples and the documentation;
+   - `SHA256SUMS.txt`.
 5. Commit, push `main`, create and push an annotated tag `v<version>`.
 6. `gh release create v<version> --title "rBlink <version>" --notes-file …`
-   with the archives and checksums. Notes cover highlights, installation
-   and known limitations (unsigned macOS builds, console window on Windows,
-   Linux runtime libraries, helpers not bundled). Do not link to repositories
-   that are not public (createImageCache currently is not).
+   with the three packages and checksums. Notes cover highlights,
+   installation and known limitations (unsigned macOS app and Windows
+   installer, Linux runtime libraries).
+
+rBlink is a GUI application on Windows (`windows_subsystem = "windows"`: no
+console window; child processes use `CREATE_NO_WINDOW`), and on macOS it
+ignores the `-psn_…` argument the Finder may pass to an app bundle.
 
 `dist/`, `target/`, `rBlink.json` and `status-*.json` files below `test/` are
 git-ignored (`.gitignore`); `Cargo.lock` is tracked.

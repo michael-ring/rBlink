@@ -5,6 +5,36 @@ It shows the JPEG previews written by `createImageCache`, lets you keep or
 discard each frame, syncs previews and decisions with a remote cache through
 `rclone`, and can delete the FITS originals of discarded frames.
 
+## Install
+
+- **macOS:** open `rblink-<version>-macos-universal.dmg` and drag rBlink to
+  Applications. The app is not signed with an Apple Developer ID: on the
+  first start macOS refuses to open it; allow it under System Settings →
+  Privacy & Security → "Open Anyway".
+- **Windows:** run `rblink-<version>-windows-x86_64-setup.exe`. It installs
+  for your user only (no administrator rights) into
+  `%LOCALAPPDATA%\Programs\rBlink` and adds a Start-menu entry; uninstall it
+  under Settings → Apps. The installer is not signed, so SmartScreen may ask
+  for confirmation ("More info" → "Run anyway").
+- **Linux:** unpack `rblink-<version>-linux-x86_64.tar.gz` and start
+  `rblink` in the folder.
+
+Every package contains `createImageCache` and `rclone`, so nothing else needs
+to be installed. On the first start rBlink copies the sample configurations
+into your configuration folder and says so in Diagnostics:
+
+| | rBlink | createImageCache |
+|---|---|---|
+| macOS | `~/Library/Application Support/rBlink/rBlink.json` | `~/Library/Application Support/createImageCache/createImageCache.json` |
+| Windows | `%APPDATA%\rBlink\rBlink.json` | `%APPDATA%\createImageCache\createImageCache.json` |
+| Linux | `~/.config/rBlink/rBlink.json` | `~/.config/createImageCache/createImageCache.json` |
+
+Both contain placeholders: enter your datasources and remotes in
+`rBlink.json` and your telescope aliases in `createImageCache.json`, then
+restart rBlink. rclone uses its own configuration as usual (`rclone config`;
+`~/.config/rclone/rclone.conf`, on Windows `%APPDATA%\rclone\rclone.conf`).
+Updating or uninstalling rBlink keeps these files.
+
 ## Run
 
 ```sh
@@ -95,14 +125,16 @@ its contents into a temporary working directory and open that copy.
 ## Configuration and external tools
 
 For remote operations, put your `rBlink.json` beside the executable, or in
-the directory above it, or the one above that; the first one found is used.
+the directory above it, or the one above that, or in the per-user
+configuration folder listed under Install; the first one found is used.
 For `cargo run` the executable is in `target/release/` or `target/debug/`, so
 an `rBlink.json` in the project root is found. Use `rBlink.json.sample` as
 the format reference. Missing or invalid configuration is reported in
 Diagnostics and disables remote operations, but local preview review keeps
 working.
 
-Install `rclone` and `createImageCache` beside rBlink or on `PATH`. On Windows
+The release packages bundle `rclone` and `createImageCache` beside rBlink.
+Otherwise install them beside rBlink or on `PATH`. On Windows
 their executable names end in `.exe`. If the plain `createImageCache` name is
 not found, rBlink also searches for `createImageCache-<target>[.exe]` matching
 its own build target (for example `createImageCache-aarch64-apple-darwin`).
@@ -178,10 +210,14 @@ and private `rBlink.json` is never copied or overwritten. A custom
 `CARGO_TARGET_DIR` is supported. An Apple SDK/Xcode command-line tools are
 required for the macOS targets.
 
-These are executables, not installers or signed application bundles. External
-helpers are not bundled; Linux still requires compatible system runtime
-libraries. Verify execution on each target OS before distributing, and include
-the third-party notices described in `License.md`.
+These are plain executables. `./package-all.sh` (needs `brew install
+makensis`) then builds the release packages in `dist/pkg/`: the macOS DMG with
+a universal `rBlink.app`, the per-user Windows installer and the Linux archive,
+each with `createImageCache` and `rclone` (downloaded at pinned versions and
+checked against pinned SHA-256 sums) and a `THIRD-PARTY-NOTICES.txt` that also
+covers them. The app and installer are unsigned. Linux still requires
+compatible system runtime libraries. Verify execution on each target OS before
+distributing. `tools/make_icons.sh` redraws the icon in `assets/`.
 
 ## Development
 

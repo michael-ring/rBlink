@@ -34,8 +34,13 @@ const AUTOSAVE_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
 const AVAILABILITY_PLOT_HEIGHT: f32 = 120.0;
 /// Height of Remote Open's project tree; it does not change with the selection.
 const REMOTE_TREE_HEIGHT: f32 = 300.0;
-/// Filter rows the tree's statistics area shows without scrolling.
-const PROJECT_STATISTICS_ROWS: usize = 8;
+/// Filter rows the tree's statistics area shows without scrolling, when the
+/// window is high enough.
+const PROJECT_STATISTICS_ROWS: usize = 14;
+/// Space kept free above and below Remote Open's tree dialog.
+const REMOTE_DIALOG_SCREEN_GAP: f32 = 12.0;
+/// Filter rows the info panel's statistics show before they scroll.
+const INFO_STATISTICS_ROWS: usize = 14;
 
 #[derive(Clone)]
 enum Action {
@@ -476,9 +481,17 @@ impl App {
         theme::apply(ctx);
         let (tx, events) = mpsc::sync_channel(64);
         let mut diagnostics = vec![];
-        // rBlink.json is beside the executable or up to two directories above it.
+        // rBlink.json is beside the executable, up to two directories above it,
+        // or in the per-user configuration directory. An installed copy starts
+        // with the shipped samples there.
         let located = match std::env::current_exe() {
-            Ok(executable) => config::locate(&executable).map_err(|searched| {
+            Ok(executable) => {
+                if !cfg!(test) {
+                    diagnostics.extend(config::install_samples(&executable));
+                }
+                config::locate(&executable)
+            }
+            .map_err(|searched| {
                 let searched: Vec<String> =
                     searched.iter().map(|p| p.display().to_string()).collect();
                 format!(
@@ -1719,10 +1732,21 @@ impl App {
                 });
                 offset = output.state.offset.y;
                 ui.separator();
+                // On a low window the statistics area gives up rows (they
+                // scroll), so OK and Cancel stay on screen.
+                let spacing = ui.spacing().item_spacing.y;
+                let below = 6.0 + ui.spacing().interact_size.y + 2.0 * spacing;
+                let limit = ui.ctx().content_rect().height()
+                    - 2.0
+                        * (REMOTE_DIALOG_SCREEN_GAP
+                            + f32::from(theme::dark_dialog().inner_margin.top))
+                    - (ui.cursor().top() - ui.min_rect().top())
+                    - below;
                 project_statistics(
                     ui,
                     tree.selected.as_ref(),
                     selected_dir.as_ref().and_then(|dir| stats.get(dir)),
+                    limit,
                 );
                 ui.add_space(6.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2269,10 +2293,11 @@ impl App {
             );
             return;
         }
-        // About eight rows; the quality graphs below get the rest of the panel.
+        // Header, INFO_STATISTICS_ROWS filter rows, Total and Integration; more
+        // rows scroll. The area shrinks to fewer rows.
         egui::ScrollArea::vertical()
             .id_salt("frame-statistics")
-            .max_height(200.0)
+            .max_height(statistics_line_height(ui) * (INFO_STATISTICS_ROWS + 3) as f32)
             .show(ui, |ui| {
                 statistics_grid(ui, "frame-statistics-grid", &rows);
             });
@@ -2987,14 +3012,18 @@ fn project_statistics(
     ui: &mut egui::Ui,
     project: Option<&remote::Project>,
     stats: Option<&std::result::Result<ProjectStats, String>>,
+    max_height: f32,
 ) {
-    let line = ui
+    let line = statistics_line_height(ui);
+    let text_line = ui
         .fonts_mut(|fonts| fonts.row_height(&egui::FontId::proportional(STATISTICS_FONT_SIZE)))
-        + 2.0;
-    // Heading, one note line, then the table: header + 8 filter rows + Total +
-    // Integration. The block has this height whatever it shows, so the tree and
-    // the buttons never move.
-    let height = line * (PROJECT_STATISTICS_ROWS + 5) as f32 + 2.0 * ui.spacing().item_spacing.y;
+        + ui.spacing().item_spacing.y;
+    // Heading, one note line, then the table: header + 14 filter rows + Total +
+    // Integration, at most `max_height` (then fewer rows are visible). The block
+    // has this height whatever it shows, so the tree and the buttons never move.
+    let height = (2.0 * text_line + line * (PROJECT_STATISTICS_ROWS + 3) as f32)
+        .min(max_height)
+        .max(2.0 * text_line + line);
     let size = Vec2::new(ui.available_width(), height);
     ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
         ui.set_min_size(size);
@@ -3176,10 +3205,21 @@ fn quality_graph(
 
 /// The Filter / Duration / Frames table with its Total and Integration rows,
 /// as shown in the info panel and in Remote Open's project tree.
+/// Height of one `statistics_grid` row, including the grid's row spacing.
+/// egui's grid makes every row at least `interact_size.y` high.
+fn statistics_line_height(ui: &mut egui::Ui) -> f32 {
+    let text =
+        ui.fonts_mut(|fonts| fonts.row_height(&egui::FontId::proportional(STATISTICS_FONT_SIZE)));
+    text.max(ui.spacing().interact_size.y) + STATISTICS_ROW_SPACING
+}
+
+/// Vertical spacing between `statistics_grid` rows.
+const STATISTICS_ROW_SPACING: f32 = 2.0;
+
 fn statistics_grid(ui: &mut egui::Ui, id: &str, rows: &[model::OverviewRow]) {
     egui::Grid::new(id)
         .num_columns(3)
-        .spacing([12.0, 2.0])
+        .spacing([12.0, STATISTICS_ROW_SPACING])
         .striped(true)
         .show(ui, |ui| {
             for header in ["Filter", "Duration", "Frames"] {
@@ -4113,6 +4153,62 @@ mod tests {
         }
         assert!(app.remote_tree.is_some());
         assert_eq!(app.remote_memory.offset, 120.0);
+    }
+
+    #[test]
+    fn remote_tree_dialog_fits_the_window_and_grows_on_tall_ones() {
+        let ctx = egui::Context::default();
+        // (title top, OK bottom) of the tree dialog on a window of this height.
+        let layout = |height: f32| -> (f32, f32) {
+            let mut app = App::new(&ctx, test_options(None));
+            app.remote_tree = Some(RemoteTree {
+                sources: vec![TreeSource {
+                    name: "speedy".into(),
+                    projects: Ok(vec![TreeProject {
+                        name: "M 31".into(),
+                        unprocessed: Ok(1),
+                    }]),
+                }],
+                ..Default::default()
+            });
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, height));
+            let mut output = None;
+            for _ in 0..3 {
+                output = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| app.show(ctx),
+                ));
+            }
+            let rect = |wanted: &str| {
+                output
+                    .as_ref()
+                    .unwrap()
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::epaint::Shape::Text(text) if text.galley.job.text == wanted => {
+                            Some(text.galley.rect.translate(text.pos.to_vec2()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {wanted:?}"))
+            };
+            (rect("Remote projects").top(), rect("OK").bottom())
+        };
+        let (top, ok) = layout(900.0);
+        assert!(
+            top >= 0.0 && ok <= 900.0 - REMOTE_DIALOG_SCREEN_GAP,
+            "{top} {ok}"
+        );
+        // A tall window shows the full area: 14 filter rows of 30 px more than
+        // the 900 px window could.
+        let (top, ok) = layout(2000.0);
+        let full = ok - top;
+        assert!(full > 900.0, "{full}");
+        assert!(ok <= 2000.0);
     }
 
     #[test]
@@ -5151,6 +5247,66 @@ mod tests {
         assert_eq!(app.filter, Filter::NotDiscarded);
         assert_eq!(filter_showing(Decision::Kept), Filter::NotDiscarded);
         assert_eq!(filter_showing(Decision::New), Filter::NotDiscarded);
+    }
+
+    #[test]
+    fn info_statistics_show_fourteen_filter_rows_before_scrolling() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/speedy/Abell 85");
+        let template = cache::load(&source, None, &AtomicBool::new(false))
+            .unwrap()
+            .frames[0]
+            .clone();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 2000.0));
+        // Whether each text is drawn inside its clip rectangle (not scrolled away).
+        let visible = |groups: usize, wanted: &[&str]| -> Vec<bool> {
+            let mut app = App::new(&ctx, test_options(None));
+            app.dataset.frames = (0..groups)
+                .map(|i| {
+                    let mut frame = template.clone();
+                    frame.path = PathBuf::from(format!("frame-{i:02}.jpg"));
+                    frame
+                        .metadata
+                        .insert("FilterName".into(), format!("F{i:02}").into());
+                    frame
+                })
+                .collect();
+            let mut output = None;
+            for _ in 0..3 {
+                output = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| app.show(ctx),
+                ));
+            }
+            let output = output.unwrap();
+            wanted
+                .iter()
+                .map(|wanted| {
+                    output.shapes.iter().any(|shape| match &shape.shape {
+                        egui::epaint::Shape::Text(text) if text.galley.job.text == *wanted => {
+                            let rect = text.galley.rect.translate(text.pos.to_vec2());
+                            shape.clip_rect.contains_rect(rect.shrink(1.0))
+                        }
+                        _ => false,
+                    })
+                })
+                .collect()
+        };
+        assert_eq!(
+            visible(
+                INFO_STATISTICS_ROWS,
+                &["F00", "F13", "Total", "Integration"]
+            ),
+            [true; 4]
+        );
+        // One row more: the table scrolls, the last lines are out of view.
+        assert_eq!(
+            visible(INFO_STATISTICS_ROWS + 1, &["F00", "Integration"]),
+            [true, false]
+        );
     }
 
     #[test]

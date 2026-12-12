@@ -63,13 +63,19 @@ fn expand_home_with(path: &Path, home: Option<&Path>) -> PathBuf {
 }
 
 /// Where `rBlink.json` may be, in search order: the executable's directory,
-/// the directory above it, and the one above that.
+/// the directory above it, the one above that, and the per-user configuration
+/// directory ([`user_dir`]).
 pub fn candidates(executable: &Path) -> Vec<PathBuf> {
+    candidates_with(executable, user_dir(APP_DIR).as_deref())
+}
+
+fn candidates_with(executable: &Path, user: Option<&Path>) -> Vec<PathBuf> {
     executable
         .parent()
         .into_iter()
         .flat_map(Path::ancestors)
         .take(3)
+        .chain(user)
         .map(|directory| directory.join(FILE_NAME))
         .collect()
 }
@@ -77,12 +83,115 @@ pub fn candidates(executable: &Path) -> Vec<PathBuf> {
 /// The first existing `rBlink.json` among [`candidates`], or the list of
 /// searched paths when there is none.
 pub fn locate(executable: &Path) -> std::result::Result<PathBuf, Vec<PathBuf>> {
-    let candidates = candidates(executable);
+    first_file(candidates(executable))
+}
+
+fn first_file(candidates: Vec<PathBuf>) -> std::result::Result<PathBuf, Vec<PathBuf>> {
     candidates
         .iter()
         .find(|path| path.is_file())
         .cloned()
         .ok_or(candidates)
+}
+
+/// rBlink's per-user configuration directory name.
+pub const APP_DIR: &str = "rBlink";
+/// The bundled `createImageCache`'s per-user configuration directory name and file.
+pub const IMAGE_CACHE_DIR: &str = "createImageCache";
+pub const IMAGE_CACHE_FILE: &str = "createImageCache.json";
+
+/// A per-user configuration directory: `~/Library/Application Support/<name>`
+/// on macOS, `%APPDATA%\<name>` on Windows, `~/.config/<name>` on Linux
+/// (createImageCache uses the same directories for its configuration).
+pub fn user_dir(name: &str) -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|dirs| dirs.config_dir().join(name))
+}
+
+/// Directories that may hold the sample files shipped with rBlink: the
+/// executable's directory and, inside a macOS application bundle,
+/// `Contents/Resources`.
+fn sample_dirs(executable: &Path) -> Vec<PathBuf> {
+    let Some(directory) = executable.parent() else {
+        return vec![];
+    };
+    let mut dirs = vec![directory.to_path_buf()];
+    if let Some(contents) = directory.parent() {
+        dirs.push(contents.join("Resources"));
+    }
+    dirs
+}
+
+/// First start of an installed copy: when no configuration file is found,
+/// copies the shipped samples (`rBlink.json.sample`, and
+/// `createImageCache.json.sample` for the bundled createImageCache) into the
+/// per-user configuration directories, so only the placeholders need editing.
+/// Nothing is copied without a sample beside the executable, and no existing
+/// file is overwritten. Returns one message per copied file or failure.
+pub fn install_samples(executable: &Path) -> Vec<String> {
+    let samples = sample_dirs(executable);
+    let mut messages = vec![];
+    if locate(executable).is_err() {
+        if let Some(dir) = user_dir(APP_DIR) {
+            messages.extend(install_sample(&samples, FILE_NAME, &dir, "your remotes"));
+        }
+    }
+    // The bundled createImageCache sits beside rBlink, so it searches the same
+    // three directories before its per-user one.
+    let beside = executable
+        .parent()
+        .into_iter()
+        .flat_map(Path::ancestors)
+        .take(3)
+        .any(|dir| dir.join(IMAGE_CACHE_FILE).is_file());
+    if !beside {
+        if let Some(dir) = user_dir(IMAGE_CACHE_DIR) {
+            messages.extend(install_sample(
+                &samples,
+                IMAGE_CACHE_FILE,
+                &dir,
+                "your telescope aliases",
+            ));
+        }
+    }
+    messages
+}
+
+/// Copies `<name>.sample` from the first of `samples` that has it to
+/// `<target>/<name>` unless that exists; `None` when nothing was done.
+fn install_sample(samples: &[PathBuf], name: &str, target: &Path, what: &str) -> Option<String> {
+    let destination = target.join(name);
+    if destination.exists() {
+        return None;
+    }
+    let sample_name = format!("{name}.sample");
+    let sample = samples
+        .iter()
+        .map(|dir| dir.join(&sample_name))
+        .find(|path| path.is_file())?;
+    let result = std::fs::read(&sample)
+        .with_context(|| format!("reading {}", sample.display()))
+        .and_then(|bytes| {
+            std::fs::create_dir_all(target)
+                .with_context(|| format!("creating {}", target.display()))?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&destination)
+                .with_context(|| format!("creating {}", destination.display()))?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            Ok(())
+        });
+    Some(match result {
+        Ok(()) => format!(
+            "Created {} from {sample_name}. It contains placeholders; edit it to configure {what}.",
+            destination.display()
+        ),
+        Err(error) => format!(
+            "Cannot create {} from {sample_name}: {error:#}",
+            destination.display()
+        ),
+    })
 }
 
 pub fn validate_component(name: &str) -> Result<()> {
@@ -190,21 +299,55 @@ mod tests {
             root.path().join("a/b").join(FILE_NAME),
             root.path().join("a").join(FILE_NAME),
         ];
-        assert_eq!(candidates(&exe), expected);
-        assert_eq!(locate(&exe), Err(expected.to_vec()));
+        let user = root.path().join("user");
+        let search = |exe: &Path| first_file(candidates_with(exe, Some(&user)));
+        let mut with_user = expected.to_vec();
+        with_user.push(user.join(FILE_NAME));
+        assert_eq!(candidates_with(&exe, None), expected);
+        assert_eq!(candidates_with(&exe, Some(&user)), with_user);
+        assert_eq!(search(&exe), Err(with_user.clone()));
         // Three levels up is out of range.
         std::fs::write(root.path().join(FILE_NAME), b"{}").unwrap();
-        assert!(locate(&exe).is_err());
+        assert!(search(&exe).is_err());
+        // The per-user file is used only when none is beside the executable.
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(&with_user[3], b"{}").unwrap();
+        assert_eq!(search(&exe), Ok(with_user[3].clone()));
         std::fs::write(&expected[2], b"{}").unwrap();
-        assert_eq!(locate(&exe), Ok(expected[2].clone()));
+        assert_eq!(search(&exe), Ok(expected[2].clone()));
         std::fs::write(&expected[1], b"{}").unwrap();
-        assert_eq!(locate(&exe), Ok(expected[1].clone()));
+        assert_eq!(search(&exe), Ok(expected[1].clone()));
         std::fs::write(&expected[0], b"{}").unwrap();
-        assert_eq!(locate(&exe), Ok(expected[0].clone()));
+        assert_eq!(search(&exe), Ok(expected[0].clone()));
         // A directory with the file's name is not a configuration file.
         let other = root.path().join("x/y/bin");
         std::fs::create_dir_all(other.join(FILE_NAME)).unwrap();
-        assert!(locate(&other.join("rblink")).is_err());
+        assert!(first_file(candidates_with(&other.join("rblink"), None)).is_err());
+    }
+
+    #[test]
+    fn samples_are_copied_once_from_the_bundle_without_overwriting() {
+        let root = tempfile::tempdir().unwrap();
+        // A macOS bundle: the executable in Contents/MacOS, samples in Resources.
+        let exe = root.path().join("rBlink.app/Contents/MacOS/rblink");
+        let resources = root.path().join("rBlink.app/Contents/Resources");
+        std::fs::create_dir_all(&resources).unwrap();
+        std::fs::write(resources.join("rBlink.json.sample"), b"sample").unwrap();
+        let samples = sample_dirs(&exe);
+        assert_eq!(samples[1], resources);
+        let target = root.path().join("config/rBlink");
+        let message = install_sample(&samples, FILE_NAME, &target, "x").unwrap();
+        assert!(message.starts_with("Created "), "{message}");
+        assert_eq!(std::fs::read(target.join(FILE_NAME)).unwrap(), b"sample");
+        // An existing file is kept, and a missing sample copies nothing.
+        std::fs::write(target.join(FILE_NAME), b"edited").unwrap();
+        assert_eq!(install_sample(&samples, FILE_NAME, &target, "x"), None);
+        assert_eq!(std::fs::read(target.join(FILE_NAME)).unwrap(), b"edited");
+        assert_eq!(
+            install_sample(&samples, IMAGE_CACHE_FILE, &target, "x"),
+            None
+        );
+        assert!(!target.join(IMAGE_CACHE_FILE).exists());
     }
 
     #[test]
