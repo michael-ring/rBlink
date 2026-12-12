@@ -33,10 +33,9 @@ relicense third-party libraries, fonts, or external tools.
 | walkdir | Unlicense OR MIT |
 | whoami | Apache-2.0 OR BSL-1.0 OR MIT |
 
-`Cargo.lock` records the resolved versions. The dependency metadata of all
-four release targets was reviewed with `cargo metadata --filter-platform`
-(normal dependencies only, rBlink 1.0.0): 179 crates for each macOS target,
-247 for Linux x86_64 and 162 for Windows x86_64, 287 distinct crates in total.
+`Cargo.lock` records the resolved versions. The dependencies of all four
+release targets were reviewed with `cargo metadata --filter-platform`: 298
+distinct crates (runtime and build-time dependencies, no dev dependencies).
 
 Almost all are available under MIT and/or Apache-2.0 (several also offer
 Zlib, BSD-2-Clause, BSD-3-Clause, 0BSD or Unlicense as alternatives). Crates
@@ -54,11 +53,14 @@ whose license is not covered by an MIT/Apache-2.0 choice:
 
 Apache-2.0-only crates include `ab_glyph`, `glutin` and `gethostname`.
 
-This summary is not a substitute for dependency license texts and attribution
-notices. Before distributing binaries, collect the applicable license texts,
-copyright notices, and font notices for the actual target and dependency
-versions and ship them with the application. Review every target separately
-and recheck after changing `Cargo.lock`.
+This summary is not a substitute for the license texts. The complete license,
+copyright and notice texts of every crate in the release binaries, including
+the fonts, are in `THIRD-PARTY-NOTICES.txt`, which ships in every release
+archive. It is generated from `Cargo.lock` by `tools/third_party_notices.py`
+(run by `build-all.sh`): it copies the license files each crate publishes, and
+for crates that publish none it uses the standard text of a license they offer
+(`tools/licenses/`) with the copyright holders from their `Cargo.toml`. Rerun
+it after every change to `Cargo.lock`.
 
 The external `rclone` and `createImageCache` executables are not bundled by
 this project. If bundled later, include their licenses and required notices

@@ -24,6 +24,7 @@ fail() {
 }
 
 command -v cargo >/dev/null || fail "cargo not found; install Rust using rustup"
+command -v python3 >/dev/null || fail "python3 not found; it generates THIRD-PARTY-NOTICES.txt"
 command -v rustup >/dev/null || fail "rustup not found; install Rust using rustup"
 command -v zig >/dev/null || fail "zig not found; install it with: brew install zig"
 cargo zigbuild --help >/dev/null 2>&1 ||
@@ -61,6 +62,8 @@ done
 
 # Do not distribute machine-specific rBlink.json, or overwrite a user's existing one.
 cp rBlink.json.sample License.md README.md "$DIST_DIR/"
+# License texts of every crate in the binaries; fails if one is missing.
+python3 tools/third_party_notices.py "$DIST_DIR/THIRD-PARTY-NOTICES.txt"
 
 echo
 echo "Built into $DIST_DIR/:"

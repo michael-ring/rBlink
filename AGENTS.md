@@ -44,7 +44,9 @@ All code lives in `src/`. Put new code in the module that owns the responsibilit
 | `sky.rs` | Target-availability astronomy without egui: angle parsing (`parse_angle`), estimated site time zone (`estimated_utc_offset`), tonight's target/Sun/Moon altitudes (`tonight`, `Night`, `Place`), twilight classes (`Light`). |
 | `theme.rs` | Dark theme, colors (`ACCENT`, `MUTED`, `WARNING`, `STRIPE`, `CANVAS`, `DISCARDED_CANVAS`, `DONE_TEXT`) and the `dark_panel()` and `dark_dialog()` frames. |
 
-`build.rs` and `build-all.sh` support release builds (see Build and verification).
+`build.rs` and `build-all.sh` support release builds (see Build and verification);
+`tools/third_party_notices.py` (Python standard library only) writes the
+third-party license texts for releases, with standard texts in `tools/licenses/`.
 
 ## GUI framework and architecture
 
@@ -942,7 +944,10 @@ are published with the GitHub CLI (`gh`). The current version is 1.0.0
    and run `./build-all.sh`.
 4. Package one archive per platform, each with a folder
    `rblink-<version>-<platform>/` containing `rblink` (`rblink.exe` on
-   Windows), `README.md`, `License.md` and `rBlink.json.sample`:
+   Windows), `README.md`, `License.md`, `rBlink.json.sample` and
+   `THIRD-PARTY-NOTICES.txt` (written by `build-all.sh` through
+   `tools/third_party_notices.py`; the build fails if a crate's license text
+   is missing):
    `rblink-<version>-macos-arm64.zip`, `-macos-x86_64.zip`,
    `-linux-x86_64.tar.gz`, `-windows-x86_64.zip`, plus `SHA256SUMS.txt`
    (`shasum -a 256`). Put them in `dist/pkg/`.
