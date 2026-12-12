@@ -934,8 +934,8 @@ after GUI behavior changes.
 ### Releases
 
 The repository is `git@github.com:michael-ring/rBlink.git` (public); releases
-are published with the GitHub CLI (`gh`). The current version is 1.0.0
-(`Cargo.toml`, tag `v1.0.0`). A release is made like this:
+are published with the GitHub CLI (`gh`). The current version is 1.0.1
+(`Cargo.toml`, tag `v1.0.1`). A release is made like this:
 
 1. Set `version` in `Cargo.toml` and let a build update `Cargo.lock`
    (`build-all.sh` builds with `--locked`).
