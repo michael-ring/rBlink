@@ -28,6 +28,8 @@ impl Config {
             &std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
         )
         .with_context(|| format!("parsing {}", path.display()))?;
+        let mut config = config;
+        config.last_dir = expand_home(&config.last_dir);
         for (name, source) in &config.datasources {
             validate_component(name)?;
             if source.cache.trim().is_empty() || source.images.trim().is_empty() {
@@ -39,6 +41,26 @@ impl Config {
 }
 
 pub const FILE_NAME: &str = "rBlink.json";
+
+/// Replaces a leading `~` (alone or followed by a separator) with the user's
+/// home directory, as a shell would; for paths given where no shell expands
+/// them (`--option=~/...`, quoted arguments, `rBlink.json`). `~user` and paths
+/// without a leading `~` are returned unchanged, as is everything when the home
+/// directory is unknown.
+pub fn expand_home(path: &Path) -> PathBuf {
+    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    expand_home_with(path, home.as_deref())
+}
+
+fn expand_home_with(path: &Path, home: Option<&Path>) -> PathBuf {
+    let mut components = path.components();
+    match (components.next(), home) {
+        (Some(std::path::Component::Normal(first)), Some(home)) if first == "~" => {
+            home.join(components.as_path())
+        }
+        _ => path.to_path_buf(),
+    }
+}
 
 /// Where `rBlink.json` may be, in search order: the executable's directory,
 /// the directory above it, and the one above that.
@@ -130,6 +152,25 @@ pub fn save_last_dir(path: &Path, directory: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_leading_tilde_expands_to_the_home_directory() {
+        let home = Path::new("/home/me");
+        let expand = |path: &str| expand_home_with(Path::new(path), Some(home));
+        assert_eq!(expand("~"), home);
+        assert_eq!(
+            expand("~/Astro/IC 5070"),
+            home.join("Astro").join("IC 5070")
+        );
+        for unchanged in ["~other/x", "a/~/b", "/abs/path", "relative", "~x"] {
+            assert_eq!(expand(unchanged), Path::new(unchanged));
+        }
+        assert_eq!(expand_home_with(Path::new("~/x"), None), Path::new("~/x"));
+        // The real home directory is used by default.
+        if let Some(dirs) = directories::BaseDirs::new() {
+            assert_eq!(expand_home(Path::new("~/x")), dirs.home_dir().join("x"));
+        }
+    }
 
     #[test]
     fn shipped_sample_configuration_is_valid() {

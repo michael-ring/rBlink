@@ -18,8 +18,10 @@ for the desktop GUI on macOS, Linux, and Windows. The Cargo application is imple
   solver, image (pixel) statistics calculation, or screen-stretch
   implementation. The frame counts per filter and duration (the overview) are
   not image statistics and are in scope, and so is the low-precision
-  altitude calculation for the target-availability graph (`sky.rs`). Delegate
-  preview generation and metadata completion to `createImageCache`.
+  altitude calculation for the target-availability graph (`sky.rs`), and so
+  is star detection and star alignment of previews for blinking (`align.rs`,
+  see Star alignment). Delegate preview generation and metadata completion to
+  `createImageCache`.
 - Do not reproduce silent error handling, first-project-only persistence, or
   success-after-failure behavior: report every failure and persist every
   affected project.
@@ -31,8 +33,9 @@ All code lives in `src/`. Put new code in the module that owns the responsibilit
 | Module | Responsibility |
 |---|---|
 | `main.rs` | Parses the command line (`parse_args` into `app::Options`) and starts eframe (1280x900 window). `#![forbid(unsafe_code)]`. |
-| `app.rs` | `App` state, egui layout (toolbar, preview canvas, info panel with frame statistics and target availability, table, filter row, status bar, dialogs: progress modal for open and sync, Remote Open's clone dialog and project tree with `project_row` and its statistics area `project_statistics`, delete confirmation `delete_dialog_ui` with `remaining_after_delete`; actions `PrepareDelete`/`Delete`), keyboard handling, filter handling (`set_filter`, `pinned`, `preset_filter`), background `Action`/`Event` plumbing (`ProgressDialog`), Remote Open session memory (`cloned`), texture cache, zoom geometry (`image_rect`, `preview_viewport`), canvas color (`canvas_fill`), headless GUI tests. |
+| `app.rs` | `App` state, egui layout (toolbar, preview canvas, info panel with frame statistics and target availability, table, filter row, status bar, dialogs: progress modal for open and sync, Remote Open's clone dialog and project tree with `project_row` and its statistics area `project_statistics`, delete confirmation `delete_dialog_ui` with `remaining_after_delete`; actions `PrepareDelete`/`Delete`), keyboard handling, filter handling (`set_filter`, `pinned`, `preset_filter`), background `Action`/`Event` plumbing (`ProgressDialog`), Remote Open session memory (`cloned`), star alignment state and drawing (`reference`, `alignments`, `default_reference`, `draw_preview`; decode-worker `ImageRequest`/`StarCache`), texture cache, zoom geometry (`image_rect`, `preview_viewport`), canvas color (`canvas_fill`), headless GUI tests. |
 | `model.rs` | `FIELDS` (34 metadata fields), `COLUMNS` (14 table columns), `Decision`, `Orientation`, `Frame` (with `original`, the linked FITS file), `Filter`, `status_key`, `overview`/`overview_by`/`OverviewRow`, `integration_seconds`, `hours_minutes`, value display rules. |
+| `align.rs` | Star alignment without egui: star detection on a half-size grey preview (`detect_stars`, `Star`), triangle matching and rigid fit (`align`, `Transform`). |
 | `cache.rs` | Recursive JPEG/FITS discovery, single-target (`Target`: Alias + Object) loading, JPEG COM JSON metadata parsing and completeness check (`has_all_fields`), dataset loading from one or more directories with progress (`load_with_progress`), sorting, FITS preview completeness check (`incomplete_previews`), unprocessed-preview count for Remote Open (`unprocessed_previews`), FITS-original links for Delete (`link_originals`), bounded JPEG decoding with orientation. |
 | `status.rs` | Per-project `status-<user>.json` load/set/save, removal of `OBSOLETE_FIELDS` on save, other-reviewer aggregation, dirty tracking, external-change detection, decision count (`decision_count`). |
 | `config.rs` | `rBlink.json` lookup (`locate`) and loading, filename-component validation, OS username, atomic writes, `lastUsedLocalDir` update. |
@@ -53,7 +56,8 @@ All code lives in `src/`. Put new code in the module that owns the responsibilit
 - Keep domain logic independent of egui: image processing, metadata, cache,
   solving, and synchronization must remain testable without opening a window.
 - The UI update function must not perform blocking file/network I/O, image
-  decoding, pixel statistics, plate solving, or subprocess waits. (Counting
+  decoding, pixel statistics, star detection or matching, plate solving, or
+  subprocess waits. (Counting
   loaded frames for the overview is cheap and done per repaint.) Workers send typed
   progress/results through bounded channels; the UI applies results without
   blocking. Workers request a repaint when new results are available.
@@ -127,11 +131,15 @@ All code lives in `src/`. Put new code in the module that owns the responsibilit
   also accepts `--create-image-cache=<path>`). With a directory argument the
   app opens it as if chosen through **Open...**. Without one it shows an empty
   state. Unknown options or extra arguments print the usage and exit with
-  status 2.
+  status 2. A leading `~` (alone or followed by a separator) in both paths
+  and in `lastUsedLocalDir` of `rBlink.json` is expanded to the user's home
+  directory (`config::expand_home`), because no shell expands it after `=`,
+  in quotes or in the configuration; `~user` is not expanded.
 - Toolbar actions: **Open...** (folder dialog starting at `lastUsedLocalDir`),
   **Remote Open...**, **Save decisions**, **Reload**, **Sync all**,
-  **Sync project**, **Delete** (see Confirmed deletion), **Cancel** (shown
-  while an operation runs), and **Diagnostics (n)**.
+  **Sync project**, the **Align stars** checkbox and **Set as reference**
+  (see Star alignment), **Delete** (see Confirmed deletion), **Cancel**
+  (shown while an operation runs), and **Diagnostics (n)**.
 - Every background operation (open, reload, save, remote open, sync, delete
   check and delete, close) runs on
   a single worker thread; only one runs at a time and the toolbar actions are
@@ -266,6 +274,39 @@ All code lives in `src/`. Put new code in the module that owns the responsibilit
     used as given, no precession, no refraction, no horizon profile). The
     night is computed once per target and night and cached; the UI repaints
     once a minute to move the marker and roll over to the next night.
+- Star alignment ("Align stars" checkbox in the toolbar, off at start, not
+  remembered between runs):
+  - Reference frame: after every load of a different target, the frame not
+    discarded by the current user with the most `DetectedStars`, then the
+    lowest `HFR` (frames without the values last; `default_reference`). It is
+    not re-picked when that frame is discarded later. **Set as reference**
+    (enabled while aligning, with a selected frame that is not the reference;
+    hover text names the reference) makes the selected frame the reference,
+    discarded or not. Reload and syncs of the same target keep the reference
+    while it exists. The reference lives in memory only.
+  - Algorithm (`align.rs`): grey half-size image, background and MAD noise
+    per 32-pixel tile, local maxima 5σ above the background with at least 3
+    bright neighbours (no hot pixels), 5x5 centroids, the 40 brightest stars;
+    triangles from each star and its 6 nearest neighbours, matched by side
+    ratios and length (scale must agree within 2 %); every two voted star
+    pairs give a candidate rigid transform, the one most pairs agree with
+    (2.5 px) is refined by least squares. Only rotation and shift: no scale
+    and no mirroring, so frames of another image scale (another camera) do
+    not align. At least 6 agreeing pairs are required.
+  - Runs only for the frame being shown, on the image-decode worker
+    (`ImageRequest::Decode` with a reference, or `ImageRequest::Align` when
+    the reference changes); the worker keeps star lists per preview and
+    orientation (`StarCache`) and sends the transform (`Event::Aligned`)
+    before the image. Transforms are kept per frame for the current reference
+    (`App::alignments`) and cleared when the reference changes or a load
+    finishes. Detection takes about 5–10 ms per preview in release builds.
+  - Display (`draw_preview`): the frame is drawn shifted and rotated onto the
+    reference inside its own, unchanged preview rectangle (tile corners
+    mapped through the transform into a mesh); preview pixels it does not
+    cover are black, and the canvas around the preview (red for discards)
+    is unchanged. Fit and 1:1 work as before. A frame that cannot be aligned,
+    or whose transform is not known yet, is shown unaligned without any
+    indication. Decisions, statistics and files are never affected.
 - Previews whose `PierSide` is `East` (case-insensitive) are displayed
   rotated by 180°; all others are shown as stored. The rotation is applied on
   the image-decode worker, never in the UI update, and the JPEG files are not
@@ -404,7 +445,10 @@ request.
   last-used directory. Data sources have an enabled flag, `CachePath`,
   `ImagesPath`. Treat `rBlink.json` as local/user state:
   never commit machine-specific values, and update `rBlink.json.sample`
-  whenever adding a configuration key.
+  whenever adding a configuration key. The sample is public and shipped in
+  every release: it holds placeholder values only (`telescope1`,
+  `cacheremote:…`, `/path/to/fits`), never real remotes or paths, and must
+  stay a valid configuration (`config::tests::shipped_sample_configuration_is_valid`).
 - Support only the recreated `createImageCache` cache format. Preserve the
   documented status-file compatibility rules; never write another user's
   status file.
@@ -843,6 +887,10 @@ metadata in JPEG comment (COM) segments:
   results from a cancelled project load cannot update the newly opened project.
 - Transfer tests assert the direction and include/exclude rules of every phase,
   current-user-only upload, and protection against overwriting dirty decisions.
+- Star alignment recovers synthetic shifts and rotations, rejects unrelated
+  and rescaled star fields, aligns the supplied NGC 2467 frames, and draws an
+  aligned frame moved by its transform; a frame is its own reference with
+  the identity.
 - Delete is only possible after Open... of a FITS folder, deletes only the
   confirmed regular FITS files of the user's discards (never symbolic links,
   previews, status records or remote files), and keeps the frames as
@@ -868,7 +916,7 @@ baseline checks are:
 ```sh
 cargo fmt --check
 cargo test
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 cargo build --release
 ./build-all.sh                 # macOS arm64/x86_64, Linux x86_64, Windows x86_64
 ```
@@ -880,3 +928,30 @@ It preserves existing `dist/` files and never copies private configuration.
 Manually verify image
 viewing, keyboard focus, table navigation, and responsive background progress
 after GUI behavior changes.
+
+### Releases
+
+The repository is `git@github.com:michael-ring/rBlink.git` (public); releases
+are published with the GitHub CLI (`gh`). The current version is 1.0.0
+(`Cargo.toml`, tag `v1.0.0`). A release is made like this:
+
+1. Set `version` in `Cargo.toml` and let a build update `Cargo.lock`
+   (`build-all.sh` builds with `--locked`).
+2. Run the baseline checks above.
+3. Empty `dist/` (only with the user's consent; `build-all.sh` never deletes)
+   and run `./build-all.sh`.
+4. Package one archive per platform, each with a folder
+   `rblink-<version>-<platform>/` containing `rblink` (`rblink.exe` on
+   Windows), `README.md`, `License.md` and `rBlink.json.sample`:
+   `rblink-<version>-macos-arm64.zip`, `-macos-x86_64.zip`,
+   `-linux-x86_64.tar.gz`, `-windows-x86_64.zip`, plus `SHA256SUMS.txt`
+   (`shasum -a 256`). Put them in `dist/pkg/`.
+5. Commit, push `main`, create and push an annotated tag `v<version>`.
+6. `gh release create v<version> --title "rBlink <version>" --notes-file …`
+   with the archives and checksums. Notes cover highlights, installation
+   and known limitations (unsigned macOS builds, console window on Windows,
+   Linux runtime libraries, helpers not bundled). Do not link to repositories
+   that are not public (createImageCache currently is not).
+
+`dist/`, `target/`, `rBlink.json` and `status-*.json` files below `test/` are
+git-ignored (`.gitignore`); `Cargo.lock` is tracked.

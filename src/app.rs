@@ -12,7 +12,7 @@ use crate::cache::{self, Dataset};
 use crate::config::{self, Config};
 use crate::model::{self, Decision, Filter};
 use crate::theme;
-use crate::{process, remote, sky, status};
+use crate::{align, process, remote, sky, status};
 
 /// The table always shows exactly this many rows, filled or empty; more scroll.
 const MIN_TABLE_ROWS: usize = 5;
@@ -259,10 +259,66 @@ enum Event {
         result: std::result::Result<Outcome, String>,
     },
     Image(PathBuf, std::result::Result<image::RgbaImage, String>),
+    /// A frame's transform onto a reference (`None`: cannot be aligned).
+    Aligned {
+        frame: PathBuf,
+        reference: PathBuf,
+        transform: Option<align::Transform>,
+    },
     /// Statistics of a project selected in Remote Open's tree.
     Stats(PathBuf, std::result::Result<ProjectStats, String>),
     Folder(Option<PathBuf>),
     LastDirectory(PathBuf),
+}
+
+/// A request to the image-decode worker.
+enum ImageRequest {
+    /// Decode a preview; with a reference, also align it to that reference.
+    Decode {
+        path: PathBuf,
+        orientation: model::Orientation,
+        reference: Option<(PathBuf, model::Orientation)>,
+    },
+    /// Align an already shown preview to a (new) reference.
+    Align {
+        path: PathBuf,
+        orientation: model::Orientation,
+        reference: (PathBuf, model::Orientation),
+    },
+}
+
+/// Stars of each preview the decode worker has seen, so aligning to a new
+/// reference does not decode the frame again.
+#[derive(Default)]
+struct StarCache {
+    stars: std::collections::HashMap<(PathBuf, model::Orientation), Vec<align::Star>>,
+}
+
+impl StarCache {
+    fn get(&mut self, path: &Path, orientation: model::Orientation) -> Result<&[align::Star]> {
+        let key = (path.to_path_buf(), orientation);
+        if !self.stars.contains_key(&key) {
+            let image = cache::decode(path, orientation)?;
+            self.stars.insert(key.clone(), align::detect_stars(&image));
+        }
+        Ok(self.stars.get(&key).map(Vec::as_slice).unwrap_or_default())
+    }
+
+    /// The transform of `path` onto `reference`; `None` when it cannot be
+    /// aligned (including when the reference cannot be read).
+    fn align(
+        &mut self,
+        path: &Path,
+        orientation: model::Orientation,
+        reference: &(PathBuf, model::Orientation),
+    ) -> Option<align::Transform> {
+        if path == reference.0 {
+            return Some(align::Transform::IDENTITY);
+        }
+        let frame = self.get(path, orientation).ok()?.to_vec();
+        let reference = self.get(&reference.0, reference.1).ok()?;
+        align::align(&frame, reference)
+    }
 }
 
 struct Texture {
@@ -287,7 +343,16 @@ pub struct App {
     decoding: Option<PathBuf>,
     shown: Option<PathBuf>,
     failed_image: Option<PathBuf>,
-    image_requests: Option<mpsc::SyncSender<(PathBuf, model::Orientation)>>,
+    image_requests: Option<mpsc::SyncSender<ImageRequest>>,
+    /// "Align stars" checkbox (off at start).
+    align_stars: bool,
+    /// The reference frame of the alignment: by default the best not-discarded
+    /// frame of the target, or the one chosen with "Set as reference".
+    reference: Option<PathBuf>,
+    /// Transforms onto the current reference (`None`: cannot be aligned).
+    alignments: std::collections::HashMap<PathBuf, Option<align::Transform>>,
+    /// Frame whose alignment the worker is computing.
+    aligning: Option<PathBuf>,
     image_worker: Option<JoinHandle<()>>,
     /// Single-slot requests to the statistics thread: project directory and user.
     stats_requests: Option<mpsc::SyncSender<(PathBuf, Option<String>)>>,
@@ -395,15 +460,49 @@ impl App {
         if cache_root.is_none() {
             diagnostics.push("Cannot locate the OS cache directory".into());
         }
-        let (requests, receiver) = mpsc::sync_channel::<(PathBuf, model::Orientation)>(1);
+        let (requests, receiver) = mpsc::sync_channel::<ImageRequest>(1);
         let image_tx = tx.clone();
         let worker_ctx = ctx.clone();
         let image_worker = std::thread::spawn(move || {
-            while let Ok((path, orientation)) = receiver.recv() {
-                let result = cache::decode(&path, orientation)
-                    .map_err(|error| format!("{}: {error:#}", path.display()));
-                if image_tx.send(Event::Image(path, result)).is_err() {
-                    break;
+            let mut stars = StarCache::default();
+            while let Ok(request) = receiver.recv() {
+                let (path, orientation, reference, image) = match request {
+                    ImageRequest::Decode {
+                        path,
+                        orientation,
+                        reference,
+                    } => {
+                        let image = cache::decode(&path, orientation);
+                        if let Ok(image) = &image {
+                            stars
+                                .stars
+                                .insert((path.clone(), orientation), align::detect_stars(image));
+                        }
+                        (path, orientation, reference, Some(image))
+                    }
+                    ImageRequest::Align {
+                        path,
+                        orientation,
+                        reference,
+                    } => (path, orientation, Some(reference), None),
+                };
+                // The transform is sent before the image, so both arrive together.
+                if let Some(reference) = reference {
+                    let transform = stars.align(&path, orientation, &reference);
+                    let event = Event::Aligned {
+                        frame: path.clone(),
+                        reference: reference.0,
+                        transform,
+                    };
+                    if image_tx.send(event).is_err() {
+                        break;
+                    }
+                }
+                if let Some(image) = image {
+                    let result = image.map_err(|error| format!("{}: {error:#}", path.display()));
+                    if image_tx.send(Event::Image(path, result)).is_err() {
+                        break;
+                    }
                 }
                 worker_ctx.request_repaint();
             }
@@ -439,6 +538,10 @@ impl App {
             shown: None,
             failed_image: None,
             image_requests: Some(requests),
+            align_stars: false,
+            reference: None,
+            alignments: Default::default(),
+            aligning: None,
             image_worker: Some(image_worker),
             stats_requests: Some(stats_requests),
             stats_worker: Some(stats_worker),
@@ -885,6 +988,18 @@ impl App {
                         self.start(Action::Open(path), ctx);
                     }
                 }
+                Event::Aligned {
+                    frame,
+                    reference,
+                    transform,
+                } => {
+                    if self.aligning.as_ref() == Some(&frame) {
+                        self.aligning = None;
+                    }
+                    if self.reference.as_ref() == Some(&reference) {
+                        self.alignments.insert(frame, transform);
+                    }
+                }
                 Event::Image(path, result) => {
                     self.decoding = None;
                     if !self.dataset.frames.iter().any(|frame| frame.path == path) {
@@ -1039,6 +1154,17 @@ impl App {
                             self.dataset = dataset;
                             self.root = root;
                             self.pinned.clear();
+                            // A different target gets its default reference; a reload
+                            // keeps the chosen one while it still exists.
+                            let keep = same_target
+                                && self.reference.as_ref().is_some_and(|reference| {
+                                    self.dataset.frames.iter().any(|f| &f.path == reference)
+                                });
+                            if !keep {
+                                self.set_reference(default_reference(&self.dataset.frames));
+                            }
+                            // Previews may have changed on disk: align again.
+                            self.alignments.clear();
                             self.selected = old
                                 .filter(|path| self.dataset.frames.iter().any(|f| &f.path == path))
                                 .or_else(|| self.dataset.frames.first().map(|f| f.path.clone()));
@@ -1787,6 +1913,21 @@ impl App {
                 !self.busy && self.config.is_some() && matches!(project, Some(Ok(_))),
                 egui::Button::new("Sync project"),
             );
+            ui.separator();
+            ui.checkbox(&mut self.align_stars, "Align stars")
+                .on_hover_text("Shift and rotate every frame onto the reference frame's stars");
+            let can_set =
+                self.align_stars && self.selected.is_some() && self.selected != self.reference;
+            let set = ui.add_enabled(can_set, egui::Button::new("Set as reference"));
+            let set = match self.reference.as_ref().and_then(|path| path.file_name()) {
+                Some(name) => set
+                    .on_hover_text(format!("Reference: {}", name.to_string_lossy()))
+                    .on_disabled_hover_text(format!("Reference: {}", name.to_string_lossy())),
+                None => set,
+            };
+            if set.clicked() {
+                self.set_reference(self.selected.clone());
+            }
             let button = match &project {
                 Some(Err(error)) => button.on_disabled_hover_text(format!("{error:#}")),
                 None => button.on_disabled_hover_text("Select an image of the project to sync."),
@@ -2219,18 +2360,15 @@ impl App {
             let view = preview_viewport(rect, self.one_to_one);
             let (image_rect, focus) = image_rect(view, dimensions, self.one_to_one, self.focus);
             self.focus = focus;
-            for (bounds, handle) in &texture.tiles {
-                let tile_rect = Rect::from_min_max(
-                    image_rect.min + bounds.min.to_vec2() * image_rect.size(),
-                    image_rect.min + bounds.max.to_vec2() * image_rect.size(),
-                );
-                ui.painter().with_clip_rect(view).image(
-                    handle.id(),
-                    tile_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            }
+            let transform = self.alignment_of(&texture.path);
+            draw_preview(
+                ui.painter(),
+                view,
+                image_rect,
+                dimensions,
+                &texture.tiles,
+                transform,
+            );
             if response.clicked() {
                 if let Some(position) = response
                     .interact_pointer_pos()
@@ -2264,6 +2402,54 @@ impl App {
         }
     }
 
+    /// The reference frame and its orientation while "Align stars" is on.
+    fn alignment_reference(&self) -> Option<(PathBuf, model::Orientation)> {
+        let reference = self.reference.as_ref().filter(|_| self.align_stars)?;
+        let frame = self
+            .dataset
+            .frames
+            .iter()
+            .find(|frame| &frame.path == reference)?;
+        Some((frame.path.clone(), frame.orientation()))
+    }
+
+    /// The transform for drawing `path`: only while aligning, and only when the
+    /// frame could be aligned. Asks the worker when it is not known yet.
+    fn alignment_of(&mut self, path: &Path) -> Option<align::Transform> {
+        let reference = self.alignment_reference()?;
+        if let Some(known) = self.alignments.get(path) {
+            return *known;
+        }
+        if self.aligning.is_none() && self.decoding.is_none() {
+            let orientation = self
+                .dataset
+                .frames
+                .iter()
+                .find(|frame| frame.path == path)
+                .map(|frame| frame.orientation())
+                .unwrap_or_default();
+            let request = ImageRequest::Align {
+                path: path.to_path_buf(),
+                orientation,
+                reference,
+            };
+            if let Some(tx) = &self.image_requests {
+                if tx.try_send(request).is_ok() {
+                    self.aligning = Some(path.to_path_buf());
+                }
+            }
+        }
+        None
+    }
+
+    /// Makes `path` the alignment reference; all transforms are recomputed.
+    fn set_reference(&mut self, path: Option<PathBuf>) {
+        if self.reference != path {
+            self.reference = path;
+            self.alignments.clear();
+        }
+    }
+
     fn request_decode(&mut self, path: &Path) {
         if self.decoding.is_none() && self.failed_image.as_deref() != Some(path) {
             let orientation = self
@@ -2273,9 +2459,21 @@ impl App {
                 .find(|frame| frame.path == path)
                 .map(|frame| frame.orientation())
                 .unwrap_or_default();
+            let reference = self
+                .alignment_reference()
+                .filter(|_| !self.alignments.contains_key(path));
+            let aligns = reference.is_some();
+            let request = ImageRequest::Decode {
+                path: path.to_path_buf(),
+                orientation,
+                reference,
+            };
             if let Some(tx) = &self.image_requests {
-                if tx.try_send((path.to_path_buf(), orientation)).is_ok() {
+                if tx.try_send(request).is_ok() {
                     self.decoding = Some(path.to_path_buf());
+                    if aligns {
+                        self.aligning = Some(path.to_path_buf());
+                    }
                 }
             }
         }
@@ -2634,6 +2832,30 @@ fn statistics_grid(ui: &mut egui::Ui, id: &str, rows: &[model::OverviewRow]) {
         });
 }
 
+/// The default alignment reference: among the frames not discarded by the
+/// current user, the one with the most `DetectedStars`, then the lowest `HFR`;
+/// frames without these values come last, ties keep the grid order.
+fn default_reference(frames: &[model::Frame]) -> Option<PathBuf> {
+    let rank = |frame: &model::Frame| {
+        (
+            frame.number("DetectedStars").unwrap_or(f64::NEG_INFINITY),
+            -frame.number("HFR").unwrap_or(f64::INFINITY),
+        )
+    };
+    frames
+        .iter()
+        .filter(|frame| frame.own != Decision::Discarded)
+        .reduce(|best, frame| {
+            let (a, b) = (rank(frame), rank(best));
+            if a.0 > b.0 || (a.0 == b.0 && a.1 > b.1) {
+                frame
+            } else {
+                best
+            }
+        })
+        .map(|frame| frame.path.clone())
+}
+
 /// Filter preset for a newly loaded target: New while some previews have no
 /// own decision yet, otherwise Not discarded.
 fn preset_filter(frames: &[model::Frame]) -> Filter {
@@ -2760,6 +2982,58 @@ fn project_from_path(path: &Path) -> Result<remote::Project> {
         name: name.into(),
         source: source.into(),
     })
+}
+
+/// Draws the preview tiles into `image_rect`, clipped to `view`. With a
+/// transform the frame is shifted and rotated onto its reference within the
+/// same rectangle; preview pixels it does not cover stay black.
+fn draw_preview(
+    painter: &egui::Painter,
+    view: Rect,
+    image_rect: Rect,
+    pixels: Vec2,
+    tiles: &[(Rect, TextureHandle)],
+    transform: Option<align::Transform>,
+) {
+    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    let Some(transform) = transform else {
+        for (bounds, handle) in tiles {
+            let tile_rect = Rect::from_min_max(
+                image_rect.min + bounds.min.to_vec2() * image_rect.size(),
+                image_rect.min + bounds.max.to_vec2() * image_rect.size(),
+            );
+            painter
+                .with_clip_rect(view)
+                .image(handle.id(), tile_rect, uv, Color32::WHITE);
+        }
+        return;
+    };
+    let clip = view.intersect(image_rect);
+    let painter = painter.with_clip_rect(clip);
+    painter.rect_filled(image_rect, 0.0, Color32::BLACK);
+    let scale = image_rect.size() / pixels;
+    let screen = |x: f32, y: f32| {
+        let (rx, ry) = transform.apply(f64::from(x), f64::from(y));
+        image_rect.min + Vec2::new(rx as f32 * scale.x, ry as f32 * scale.y)
+    };
+    for (bounds, handle) in tiles {
+        let (min, max) = (bounds.min.to_vec2() * pixels, bounds.max.to_vec2() * pixels);
+        let mut mesh = egui::Mesh::with_texture(handle.id());
+        for (corner, uv) in [
+            ((min.x, min.y), uv.left_top()),
+            ((max.x, min.y), uv.right_top()),
+            ((max.x, max.y), uv.right_bottom()),
+            ((min.x, max.y), uv.left_bottom()),
+        ] {
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: screen(corner.0, corner.1),
+                uv,
+                color: Color32::WHITE,
+            });
+        }
+        mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+        painter.add(egui::Shape::mesh(mesh));
+    }
 }
 
 /// Horizontal space kept free on each side of a 1:1 preview, so the canvas
@@ -4380,6 +4654,100 @@ mod tests {
             .iter()
             .any(|d| d.contains("no telescope alias and object detected")));
         assert_eq!(app.dataset.frames.len(), frames);
+    }
+
+    #[test]
+    fn align_stars_draws_frames_shifted_onto_the_reference() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/cdk14/NGC 2467");
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "jpg") {
+                std::fs::copy(&path, temp.path().join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        app.user = Some("review-test".into());
+        app.config = None;
+        open_and_wait(&mut app, &ctx, temp.path());
+        app.set_filter(Filter::All);
+        // Default reference: most DetectedStars among the not-discarded frames.
+        let best = app
+            .dataset
+            .frames
+            .iter()
+            .max_by(|a, b| {
+                a.number("DetectedStars")
+                    .unwrap_or(0.0)
+                    .total_cmp(&b.number("DetectedStars").unwrap_or(0.0))
+            })
+            .unwrap()
+            .path
+            .clone();
+        assert_eq!(app.reference, Some(best.clone()));
+        assert!(!app.align_stars);
+        let other = app
+            .dataset
+            .frames
+            .iter()
+            .find(|frame| frame.path != best)
+            .unwrap()
+            .path
+            .clone();
+        app.selected = Some(other.clone());
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0));
+        // First vertex of the preview's first tile, as drawn.
+        let corner = |app: &mut App| -> Option<Pos2> {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            );
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Mesh(mesh)
+                    if mesh.texture_id != egui::TextureId::default() =>
+                {
+                    mesh.vertices.first().map(|vertex| vertex.pos)
+                }
+                _ => None,
+            })
+        };
+        let wait = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !done(app) {
+                assert!(std::time::Instant::now() < deadline);
+                corner(app);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        wait(&mut app, &|app| {
+            app.textures.iter().any(|t| t.path == other)
+        });
+        let plain = corner(&mut app).unwrap();
+        assert!(app.alignments.is_empty());
+        app.align_stars = true;
+        wait(&mut app, &|app| app.alignments.contains_key(&other));
+        let transform = app.alignments[&other].expect("NGC 2467 frames align");
+        let aligned = corner(&mut app).unwrap();
+        // The tile corner moved by the transform of pixel (0, 0), at fit scale.
+        let pixels = app.textures.iter().find(|t| t.path == other).unwrap().size;
+        let shift = aligned - plain;
+        let (tx, ty) = transform.apply(0.0, 0.0);
+        let fit = shift.length() / (tx.hypot(ty) as f32);
+        assert!(shift.length() > 0.0, "{plain:?} {aligned:?}");
+        assert!(fit > 0.0 && fit < 1.0, "fit scale {fit} for {pixels:?}");
+        assert!((shift.x / fit - tx as f32).abs() < 0.5 && (shift.y / fit - ty as f32).abs() < 0.5);
+        // "Set as reference" makes the shown frame the reference: it draws as is.
+        app.set_reference(Some(other.clone()));
+        assert!(app.alignments.is_empty());
+        wait(&mut app, &|app| app.alignments.contains_key(&other));
+        assert_eq!(app.alignments[&other], Some(align::Transform::IDENTITY));
+        assert_eq!(corner(&mut app).unwrap(), plain);
+        app.align_stars = false;
+        assert_eq!(corner(&mut app).unwrap(), plain);
     }
 
     #[test]

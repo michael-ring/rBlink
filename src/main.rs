@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod align;
 mod app;
 mod cache;
 mod config;
@@ -10,7 +11,7 @@ mod status;
 mod theme;
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::Path;
 
 use eframe::egui;
 
@@ -45,18 +46,18 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<app::Options, 
         let text = arg.to_string_lossy();
         if text == FLAG {
             let path = args.next().ok_or(format!("{FLAG} needs a path"))?;
-            options.create_image_cache = Some(PathBuf::from(path));
+            options.create_image_cache = Some(config::expand_home(Path::new(&path)));
         } else if let Some(path) = text.strip_prefix(&format!("{FLAG}=")) {
             if path.is_empty() {
                 return Err(format!("{FLAG} needs a path"));
             }
-            options.create_image_cache = Some(PathBuf::from(path));
+            options.create_image_cache = Some(config::expand_home(Path::new(path)));
         } else if text.starts_with("--") {
             return Err(format!("unknown option {text}"));
         } else if options.directory.is_some() {
             return Err(format!("unexpected argument {text}"));
         } else {
-            options.directory = Some(PathBuf::from(arg));
+            options.directory = Some(config::expand_home(Path::new(&arg)));
         }
     }
     Ok(options)
@@ -65,6 +66,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<app::Options, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn parse(args: &[&str]) -> Result<app::Options, String> {
         parse_args(args.iter().map(OsString::from))
@@ -88,6 +90,15 @@ mod tests {
             options.create_image_cache,
             Some(PathBuf::from("/opt/cic dir/createImageCache"))
         );
+        // `~` is expanded even where the shell does not (after `=`, quoted).
+        if let Some(dirs) = directories::BaseDirs::new() {
+            let options = parse(&["--create-image-cache=~/bin/cic", "~/Astro"]).unwrap();
+            assert_eq!(
+                options.create_image_cache,
+                Some(dirs.home_dir().join("bin/cic"))
+            );
+            assert_eq!(options.directory, Some(dirs.home_dir().join("Astro")));
+        }
         let options = parse(&["my dir", "--create-image-cache=tool"]).unwrap();
         assert_eq!(options.directory, Some(PathBuf::from("my dir")));
         assert_eq!(options.create_image_cache, Some(PathBuf::from("tool")));

@@ -17,7 +17,9 @@ Usage: `rBlink [--create-image-cache <path>] [directory]` (also
 `--create-image-cache=<path>`). A directory argument is opened as if chosen
 with **Open...**. `--create-image-cache <path>` uses that `createImageCache`
 executable instead of searching beside rBlink and on `PATH`. Unknown options
-print the usage and exit with status 2.
+print the usage and exit with status 2. A leading `~` in these paths and in
+`lastUsedLocalDir` is expanded to your home directory, also after `=` or in
+quotes.
 
 ## Reviewing
 
@@ -30,11 +32,16 @@ other objects or telescopes are skipped and reported in Diagnostics.
 The window, top to bottom:
 
 - **Toolbar**: Open..., Remote Open..., Save decisions, Reload, Sync all,
-  Sync project, Delete, Cancel (while an operation runs) and Diagnostics (n).
+  Sync project, Align stars, Set as reference, Delete, Cancel (while an
+  operation runs) and Diagnostics (n).
 - **Preview** on the left. Click it to toggle fit and 1:1 (one JPEG pixel per
   logical display point; in 1:1 50 points stay free left and right). The
   background turns red when you discarded the selected frame. Frames with
-  `PierSide` East are shown rotated by 180°.
+  `PierSide` East are shown rotated by 180°. With **Align stars** on, each
+  frame is shifted and rotated so its stars sit on the reference frame's
+  stars (by default the not-discarded frame with the most detected stars;
+  **Set as reference** picks the selected one). Pixels without data turn
+  black; frames that cannot be matched are shown as they are.
 - **Info panel** on the right: frame counts, unsaved-decisions note,
   **NOT DISCARDED** statistics per filter and exposure time with Total and
   Integration (hh:mm), and **Target availability**: tonight's altitude of the

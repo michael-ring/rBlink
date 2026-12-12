@@ -33,11 +33,26 @@ relicense third-party libraries, fonts, or external tools.
 | walkdir | Unlicense OR MIT |
 | whoami | Apache-2.0 OR BSL-1.0 OR MIT |
 
-`Cargo.lock` records the resolved versions. The native macOS dependency
-metadata was reviewed using `cargo metadata`. Its transitive dependencies
-include permissive MIT, Apache-2.0, BSD, ISC, Zlib, CC0, Unlicense, and Unicode
-licenses, as well as `option-ext` under MPL-2.0 (used unmodified).
-egui's bundled fonts additionally include OFL-1.1 and Ubuntu-font-1.0 terms.
+`Cargo.lock` records the resolved versions. The dependency metadata of all
+four release targets was reviewed with `cargo metadata --filter-platform`
+(normal dependencies only, rBlink 1.0.0): 179 crates for each macOS target,
+247 for Linux x86_64 and 162 for Windows x86_64, 287 distinct crates in total.
+
+Almost all are available under MIT and/or Apache-2.0 (several also offer
+Zlib, BSD-2-Clause, BSD-3-Clause, 0BSD or Unlicense as alternatives). Crates
+whose license is not covered by an MIT/Apache-2.0 choice:
+
+| License | Crates | Targets |
+|---|---|---|
+| Unicode-3.0 | `icu_*`, `zerovec`, `yoke`, `tinystr` and related ICU4X crates; `unicode-ident` (also MIT OR Apache-2.0) | all |
+| Zlib | `foldhash`, `zlib-rs` | all |
+| MPL-2.0 | `option-ext` (used unmodified) | all |
+| ISC | `libloading` | all |
+| CC0-1.0 | `hexf-parse` | all |
+| BSL-1.0 | `clipboard-win`, `error-code` | Windows |
+| OFL-1.1 and Ubuntu-font-1.0 | fonts bundled by `epaint_default_fonts` | all |
+
+Apache-2.0-only crates include `ab_glyph`, `glutin` and `gethostname`.
 
 This summary is not a substitute for dependency license texts and attribution
 notices. Before distributing binaries, collect the applicable license texts,
