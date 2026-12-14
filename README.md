@@ -7,6 +7,13 @@ discard each frame, syncs previews and decisions with a remote cache through
 
 ## Install
 
+rBlink checks GitHub for a newer release at every start. When there is one,
+it downloads it into your Downloads folder (the status bar shows the
+progress), checks it, and offers **Upgrade now** or **Later**. Upgrade now
+saves your decisions, then opens the disk image (macOS: drag rBlink into
+Applications) or starts the installer (Windows) and closes rBlink. Without a
+network connection nothing happens.
+
 - **macOS:** open `rblink-<version>-macos-universal.dmg` and drag rBlink to
   Applications. The app is not signed with an Apple Developer ID: on the
   first start macOS refuses to open it; allow it under System Settings →
@@ -131,7 +138,10 @@ the directory above it, or the one above that, or in the per-user
 configuration folder listed under Install; the first one found is used.
 For `cargo run` the executable is in `target/release/` or `target/debug/`, so
 an `rBlink.json` in the project root is found. Use `rBlink.json.sample` as
-the format reference. Missing or invalid configuration is reported in
+the format reference. In JSON a single backslash starts an escape, so write
+Windows paths with doubled backslashes or forward slashes (`"D:\\test"` or
+`"D:/test"`; `"D:\test"` would contain a tab). Problems in the file are
+reported with the line, the line itself and a hint. Missing or invalid configuration is reported in
 Diagnostics and disables remote operations, but local preview review keeps
 working.
 
@@ -172,9 +182,10 @@ For each name it searches beside rBlink first, then on `PATH`.
   the selected image's project and only works for projects in the OS cache.
   **Sync all** works on all enabled datasources of the OS cache; with nothing
   open it does not load anything afterwards.
-- **Cancel:** stops the owned helper processes. Helper error reports omit raw
-  stdout/stderr to avoid displaying credentials; configuration issues and
-  exit status are reported in Diagnostics.
+- **Cancel:** stops the owned helper processes. When createImageCache fails,
+  its own error message (for example a broken `createImageCache.json`, with
+  the line) is shown in Diagnostics. rclone's raw output is never shown,
+  because it may contain credentials; its exit status is reported.
 
 **Delete** permanently deletes the local FITS originals of the frames you
 discarded. It only works for a target opened from its FITS folder with

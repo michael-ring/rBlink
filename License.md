@@ -28,13 +28,16 @@ relicense third-party libraries, fonts, or external tools.
 | egui_extras | MIT OR Apache-2.0 |
 | image | MIT OR Apache-2.0 |
 | rfd | MIT |
+| ring | Apache-2.0 AND ISC |
+| rustls | Apache-2.0 OR ISC OR MIT |
 | serde / serde_json | MIT OR Apache-2.0 |
 | tempfile | MIT OR Apache-2.0 |
+| ureq | MIT OR Apache-2.0 |
 | walkdir | Unlicense OR MIT |
 | whoami | Apache-2.0 OR BSL-1.0 OR MIT |
 
 `Cargo.lock` records the resolved versions. The dependencies of all four
-release targets were reviewed with `cargo metadata --filter-platform`: 298
+release targets were reviewed with `cargo metadata --filter-platform`: 314
 distinct crates (runtime and build-time dependencies, no dev dependencies).
 
 Almost all are available under MIT and/or Apache-2.0 (several also offer
@@ -46,7 +49,8 @@ whose license is not covered by an MIT/Apache-2.0 choice:
 | Unicode-3.0 | `icu_*`, `zerovec`, `yoke`, `tinystr` and related ICU4X crates; `unicode-ident` (also MIT OR Apache-2.0) | all |
 | Zlib | `foldhash`, `zlib-rs` | all |
 | MPL-2.0 | `option-ext` (used unmodified) | all |
-| ISC | `libloading` | all |
+| ISC | `libloading`, `rustls-webpki`, `untrusted`; `ring` (Apache-2.0 AND ISC) | all |
+| CDLA-Permissive-2.0 | `webpki-roots` (the Mozilla root certificates for HTTPS) | all |
 | CC0-1.0 | `hexf-parse` | all |
 | BSL-1.0 | `clipboard-win`, `error-code` | Windows |
 | OFL-1.1 and Ubuntu-font-1.0 | fonts bundled by `epaint_default_fonts` | all |

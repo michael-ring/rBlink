@@ -42,6 +42,7 @@ fn list_projects(program: &Path, root: &str, cancel: &AtomicBool) -> Result<Vec<
         &["lsjson".into(), root.into(), "--dirs-only".into()],
         cancel,
         &|_| {},
+        process::Errors::Hidden,
     )?;
     parse_projects(&output)
 }

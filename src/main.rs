@@ -11,6 +11,7 @@ mod remote;
 mod sky;
 mod status;
 mod theme;
+mod update;
 
 use std::ffi::OsString;
 use std::path::Path;

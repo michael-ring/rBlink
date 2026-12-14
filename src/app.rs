@@ -12,7 +12,7 @@ use crate::cache::{self, Dataset};
 use crate::config::{self, Config};
 use crate::model::{self, Decision, Filter};
 use crate::theme;
-use crate::{align, process, remote, sky, status};
+use crate::{align, process, remote, sky, status, update};
 
 /// The table always shows exactly this many rows, filled or empty; more scroll.
 const MIN_TABLE_ROWS: usize = 5;
@@ -229,6 +229,14 @@ impl ProjectStats {
     }
 }
 
+/// A newer release whose package is downloaded and checked.
+#[derive(Clone, Debug, PartialEq)]
+struct UpdateOffer {
+    version: String,
+    notes: String,
+    path: PathBuf,
+}
+
 /// The Remote Open project dialog and its selection.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct RemoteTree {
@@ -319,6 +327,8 @@ enum Event {
     /// Statistics of a project selected in Remote Open's tree.
     Stats(PathBuf, std::result::Result<ProjectStats, String>),
     Folder(Option<PathBuf>),
+    /// Release check: download progress, a ready package, or a damaged download.
+    Update(std::result::Result<update::Progress, String>),
     LastDirectory(PathBuf),
 }
 
@@ -411,6 +421,14 @@ pub struct App {
     stats_requests: Option<mpsc::SyncSender<(PathBuf, Option<String>)>>,
     stats_worker: Option<JoinHandle<()>>,
     stats_cancel: Arc<AtomicBool>,
+    /// Stops the release download when rBlink closes.
+    update_cancel: Arc<AtomicBool>,
+    /// "Downloading rBlink 1.5.0... 40 %" while the new release downloads.
+    update_progress: Option<String>,
+    /// A downloaded newer release, offered in a dialog until Upgrade or Later.
+    update_offer: Option<UpdateOffer>,
+    /// Upgrade now was chosen: start this package once decisions are saved.
+    upgrade_after_close: Option<PathBuf>,
     /// Statistics of projects selected in the open tree, and the request running.
     stats: std::collections::HashMap<PathBuf, std::result::Result<ProjectStats, String>>,
     stats_loading: Option<PathBuf>,
@@ -507,11 +525,13 @@ impl App {
         };
         let (config_path, config) = match located {
             Ok(path) => match Config::load(&path) {
-                Ok(config) => (path, Some(config)),
+                Ok((config, warnings)) => {
+                    diagnostics.extend(warnings);
+                    (path, Some(config))
+                }
+                // The message names the place in the file and how to fix it.
                 Err(error) => {
-                    diagnostics.push(format!(
-                        "{error:#}. Fix the file or replace it with a copy of rBlink.json.sample."
-                    ));
+                    diagnostics.push(format!("{error:#}"));
                     (path, None)
                 }
             },
@@ -619,6 +639,10 @@ impl App {
             stats_requests: Some(stats_requests),
             stats_worker: Some(stats_worker),
             stats_cancel,
+            update_cancel: Arc::new(AtomicBool::new(false)),
+            update_progress: None,
+            update_offer: None,
+            upgrade_after_close: None,
             stats: Default::default(),
             stats_loading: None,
             events,
@@ -664,7 +688,46 @@ impl App {
         if let Some(path) = initial {
             app.start(Action::Open(path), ctx);
         }
+        // Tests never touch the network.
+        if !cfg!(test) {
+            app.check_for_update(ctx);
+        }
         app
+    }
+
+    /// Looks for a newer release on GitHub in the background and downloads it
+    /// into the Downloads folder. Network problems are silent; a damaged
+    /// download is reported.
+    fn check_for_update(&mut self, ctx: &egui::Context) {
+        let Some(downloads) = directories::UserDirs::new()
+            .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
+        else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let cancel = self.update_cancel.clone();
+        // Detached: it only touches its own files, and a download stops at the
+        // next chunk once `update_cancel` is set.
+        std::thread::spawn(move || {
+            let report = |progress: update::Progress| {
+                let _ = match progress {
+                    update::Progress::Downloading { .. } => {
+                        tx.try_send(Event::Update(Ok(progress))).map_err(|_| ())
+                    }
+                    update::Progress::Ready { .. } => {
+                        tx.send(Event::Update(Ok(progress))).map_err(|_| ())
+                    }
+                };
+                ctx.request_repaint();
+            };
+            if let Err(error) = update::check(&downloads, &cancel, &report) {
+                if error.downcast_ref::<update::Damaged>().is_some() {
+                    let _ = tx.send(Event::Update(Err(format!("{error:#}"))));
+                    ctx.request_repaint();
+                }
+            }
+        });
     }
 
     fn error(&mut self, message: impl Into<String>) {
@@ -833,6 +896,8 @@ impl App {
                                     ],
                                     &cancel,
                                     &generator,
+                                    // createImageCache explains its problems to the user.
+                                    process::Errors::Shown,
                                 );
                                 if let Err(error) = result {
                                     anyhow::ensure!(
@@ -1054,6 +1119,51 @@ impl App {
                         config.last_dir = path;
                     }
                 }
+                Event::Update(result) => match result {
+                    Ok(update::Progress::Downloading {
+                        version,
+                        done,
+                        total,
+                    }) => {
+                        self.update_progress =
+                            Some(match done.saturating_mul(100).checked_div(total) {
+                                Some(percent) => {
+                                    format!(
+                                        "Downloading rBlink {version}... {} %",
+                                        percent.min(100)
+                                    )
+                                }
+                                None => format!("Downloading rBlink {version}..."),
+                            });
+                    }
+                    Ok(update::Progress::Ready {
+                        version,
+                        notes,
+                        path,
+                    }) => {
+                        self.update_progress = None;
+                        let installed = std::env::current_exe()
+                            .is_ok_and(|executable| update::installed(&executable));
+                        if installed {
+                            self.update_offer = Some(UpdateOffer {
+                                version,
+                                notes,
+                                path,
+                            });
+                        } else {
+                            // A development build or a copy outside the installer's
+                            // place: only say where the new release is.
+                            self.error(format!(
+                                "rBlink {version} is available; it was downloaded to {}.",
+                                path.display()
+                            ));
+                        }
+                    }
+                    Err(message) => {
+                        self.update_progress = None;
+                        self.error(message);
+                    }
+                },
                 Event::Folder(path) => {
                     self.folder_dialog = false;
                     if let Some(path) = path {
@@ -1146,6 +1256,8 @@ impl App {
                         }
                     }
                     self.dataset.statuses = statuses;
+                    // Only the close that Upgrade now started runs the upgrade.
+                    let upgrade = self.upgrade_after_close.take();
                     if !merged.is_empty() {
                         // Decisions another program wrote are shown, too.
                         status::refresh(&mut self.dataset.frames, &self.dataset.statuses);
@@ -1165,10 +1277,16 @@ impl App {
                         Ok(Outcome::Synced) => {
                             self.activity = "Sync complete. Open a folder to review.".into();
                         }
-                        Ok(Outcome::Close) => {
-                            self.allow_close = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
+                        Ok(Outcome::Close) => match upgrade.map(|p| update::start_upgrade(&p)) {
+                            Some(Err(error)) => {
+                                // Decisions are saved; rBlink stays open to say why.
+                                self.error(format!("Cannot start the upgrade: {error:#}"));
+                            }
+                            _ => {
+                                self.allow_close = true;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        },
                         Ok(Outcome::DeletePlan(plan)) => {
                             if plan.files.is_empty() {
                                 for problem in &plan.problems {
@@ -1329,7 +1447,8 @@ impl App {
             || self.close_prompt
             || self.folder_dialog
             || self.remote_tree.is_some()
-            || self.delete_plan.is_some();
+            || self.delete_plan.is_some()
+            || self.update_shown();
         let due = now.duration_since(since) >= AUTOSAVE_AFTER
             && now.duration_since(self.last_input) >= AUTOSAVE_IDLE;
         if !blocked && due {
@@ -1582,6 +1701,81 @@ impl App {
             });
         });
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+
+    /// Whether the upgrade offer is on screen: it waits until no operation
+    /// runs and no other dialog is open.
+    fn update_shown(&self) -> bool {
+        self.update_offer.is_some()
+            && !self.busy
+            && self.progress_dialog.is_none()
+            && self.clone_dialog.is_none()
+            && self.remote_tree.is_none()
+            && self.delete_plan.is_none()
+            && !self.close_prompt
+            && !self.folder_dialog
+    }
+
+    /// The upgrade offer: version, release notes, where the package is, and
+    /// Upgrade now (macOS and Windows) or Later.
+    fn update_dialog_ui(&mut self, ctx: &egui::Context) {
+        if !self.update_shown() {
+            return;
+        }
+        let Some(offer) = self.update_offer.clone() else {
+            return;
+        };
+        let mut upgrade = false;
+        let mut later = false;
+        egui::Modal::new(egui::Id::new("update-offer"))
+            .frame(theme::dark_dialog())
+            .show(ctx, |ui| {
+                theme::dialog_widgets(ui);
+                ui.set_width(520.0);
+                ui.label(dialog_title(&format!("rBlink {} is available", offer.version)));
+                ui.label(format!(
+                    "You have rBlink {}. The new version was downloaded to {}.",
+                    env!("CARGO_PKG_VERSION"),
+                    offer.path.display()
+                ));
+                if !offer.notes.trim().is_empty() {
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(&offer.notes).small());
+                        });
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(if cfg!(target_os = "macos") {
+                        "Upgrade now saves your decisions, opens the disk image and quits                          rBlink. Drag rBlink into Applications to replace the old version."
+                    } else if cfg!(windows) {
+                        "Upgrade now saves your decisions, starts the installer and closes                          rBlink. Click through the installer to replace the old version."
+                    } else {
+                        "Unpack the archive and replace the old rBlink folder with it."
+                    })
+                    .small()
+                    .color(theme::MUTED),
+                );
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Later").clicked() {
+                        later = true;
+                    }
+                    if update::CAN_UPGRADE && ui.button("Upgrade now").clicked() {
+                        upgrade = true;
+                    }
+                });
+            });
+        if upgrade {
+            self.update_offer = None;
+            self.upgrade_after_close = Some(offer.path);
+            self.start(Action::Close, ctx);
+        } else if later {
+            // Asked again at the next start.
+            self.update_offer = None;
+        }
     }
 
     /// Modal project tree after cloning. Double-clicking a row, or selecting it
@@ -1920,6 +2114,7 @@ impl App {
             || self.clone_dialog.is_some()
             || self.folder_dialog
             || self.close_prompt
+            || self.update_shown()
         {
             return;
         }
@@ -2798,7 +2993,15 @@ impl App {
                         .max_height(400.0)
                         .show(ui, |ui| {
                             for message in &self.diagnostics {
-                                ui.label(message);
+                                // The first line says what is wrong; further lines
+                                // (file excerpts with a "^" marker, hints) are
+                                // monospace so the marker lines up.
+                                let (first, rest) =
+                                    message.split_once('\n').unwrap_or((message, ""));
+                                ui.label(first);
+                                if !rest.is_empty() {
+                                    ui.label(egui::RichText::new(rest).monospace());
+                                }
                                 ui.separator();
                             }
                         });
@@ -2807,6 +3010,7 @@ impl App {
         self.clone_dialog_ui(ctx);
         self.remote_tree_ui(ctx);
         self.delete_dialog_ui(ctx);
+        self.update_dialog_ui(ctx);
         if let Some(progress) = self.progress_dialog.clone() {
             egui::Modal::new(egui::Id::new("progress-dialog")).show(ctx, |ui| {
                 theme::dialog_widgets(ui);
@@ -2896,6 +3100,11 @@ impl App {
                             .small()
                             .color(theme::MUTED),
                     );
+                    if let Some(progress) = &self.update_progress {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(egui::RichText::new(progress).small().color(theme::MUTED));
+                        });
+                    }
                 });
             });
         egui::TopBottomPanel::bottom("table")
@@ -3003,6 +3212,7 @@ impl Drop for App {
         self.cancel.store(true, Ordering::Relaxed);
         self.image_requests.take();
         self.stats_cancel.store(true, Ordering::Relaxed);
+        self.update_cancel.store(true, Ordering::Relaxed);
         self.stats_requests.take();
         // Drop queued image results before waiting, so a full channel cannot block shutdown.
         let (_, empty) = mpsc::sync_channel(1);
@@ -5618,6 +5828,96 @@ mod tests {
             .iter()
             .any(|d| d.contains("no telescope alias and object detected")));
         assert_eq!(app.dataset.frames.len(), frames);
+    }
+
+    #[test]
+    fn upgrade_offer_waits_for_operations_and_later_dismisses_it() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0));
+        let render = |app: &mut App, events: Vec<egui::Event>| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            );
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) => Some((
+                        text.galley.job.text.clone(),
+                        text.galley.rect.translate(text.pos.to_vec2()).center(),
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // Download progress goes to the right of the status line.
+        app.tx
+            .send(Event::Update(Ok(update::Progress::Downloading {
+                version: "9.9.9".into(),
+                done: 40,
+                total: 100,
+            })))
+            .unwrap();
+        let texts = render(&mut app, vec![]);
+        assert!(texts
+            .iter()
+            .any(|(t, _)| t == "Downloading rBlink 9.9.9... 40 %"));
+        app.update_offer = Some(UpdateOffer {
+            version: "9.9.9".into(),
+            notes: "Release notes".into(),
+            path: PathBuf::from("rblink-9.9.9.dmg"),
+        });
+        // Not while an operation runs or another dialog is open.
+        app.busy = true;
+        assert!(!app.update_shown());
+        app.busy = false;
+        app.close_prompt = true;
+        assert!(!app.update_shown());
+        app.close_prompt = false;
+        assert!(app.update_shown());
+        render(&mut app, vec![]);
+        let texts = render(&mut app, vec![]);
+        assert!(texts.iter().any(|(t, _)| t == "rBlink 9.9.9 is available"));
+        assert!(texts.iter().any(|(t, _)| t == "Release notes"));
+        assert_eq!(
+            texts.iter().any(|(t, _)| t == "Upgrade now"),
+            update::CAN_UPGRADE
+        );
+        // Later closes it for this session; nothing is started.
+        let later = texts.iter().find(|(t, _)| t == "Later").unwrap().1;
+        let click = |pos| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        render(&mut app, click(later));
+        assert!(app.update_offer.is_none());
+        assert!(app.upgrade_after_close.is_none() && !app.busy);
+        // A damaged download is reported.
+        app.tx
+            .send(Event::Update(Err("The download of x is damaged".into())))
+            .unwrap();
+        render(&mut app, vec![]);
+        assert!(app.diagnostics.iter().any(|d| d.contains("is damaged")));
+        assert!(app.update_progress.is_none());
     }
 
     #[test]

@@ -3,41 +3,304 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
 use serde_json::Value;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone)]
 pub struct Source {
     pub enabled: bool,
-    #[serde(rename = "CachePath")]
+    /// `CachePath`.
     pub cache: String,
-    #[serde(rename = "ImagesPath")]
+    /// `ImagesPath`: required, but reserved for deleting remote originals.
+    #[allow(dead_code)]
     pub images: String,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone)]
 pub struct Config {
     pub datasources: BTreeMap<String, Source>,
-    #[serde(rename = "lastUsedLocalDir")]
+    /// `lastUsedLocalDir`; empty when missing or unusable (see [`Config::load`]).
     pub last_dir: PathBuf,
 }
 
+/// Advice appended to every problem with `rBlink.json`.
+const FIX_ADVICE: &str = "Fix the file or replace it with a copy of rBlink.json.sample.";
+
 impl Config {
-    pub fn load(path: &Path) -> Result<Self> {
-        let config: Self = serde_json::from_slice(
-            &std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
-        )
-        .with_context(|| format!("parsing {}", path.display()))?;
-        let mut config = config;
-        config.last_dir = expand_home(&config.last_dir);
-        for (name, source) in &config.datasources {
-            validate_component(name)?;
-            if source.cache.trim().is_empty() || source.images.trim().is_empty() {
-                bail!("datasource {name} has an empty CachePath or ImagesPath");
-            }
+    /// Reads `rBlink.json`. Syntax errors and wrong content are reported in the
+    /// words of the file (keys, line, the line itself, a hint), not as Rust
+    /// types. A missing or unusable `lastUsedLocalDir` is only a warning
+    /// (returned next to the configuration): the Open... dialog then starts in
+    /// the home directory.
+    pub fn load(path: &Path) -> Result<(Self, Vec<String>)> {
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            anyhow::anyhow!(
+                "{} is not UTF-8 text; save it as UTF-8. {FIX_ADVICE}",
+                path.display()
+            )
+        })?;
+        let root: Value = serde_json::from_str(&text)
+            .map_err(|error| anyhow::anyhow!(describe_json_error(path, &text, &error)))?;
+        let mut warnings = vec![];
+        let config = read_config(&root, &text)
+            .map_err(|(line, message)| anyhow::anyhow!(located(path, &text, line, &message)))?;
+        let (config, warning) = config;
+        if let Some((line, message)) = warning {
+            warnings.push(located(path, &text, line, &message));
         }
-        Ok(config)
+        Ok((config, warnings))
     }
+}
+
+/// A problem in a JSON file: the line it is on (if known) and what is wrong.
+type Problem = (Option<usize>, String);
+
+/// The configuration in `root`, and a warning about `lastUsedLocalDir`.
+fn read_config(
+    root: &Value,
+    text: &str,
+) -> std::result::Result<(Config, Option<Problem>), Problem> {
+    let root = root.as_object().ok_or((
+        Some(1),
+        "the file must contain one object: { \"datasources\": { ... }, \"lastUsedLocalDir\": \"...\" }"
+            .to_string(),
+    ))?;
+    let sources_line = key_line(text, 0, "datasources");
+    let sources = match root.get("datasources") {
+        None => {
+            return Err((
+                None,
+                "\"datasources\" is missing; it lists the remotes, see rBlink.json.sample".into(),
+            ))
+        }
+        Some(Value::Object(sources)) => sources,
+        Some(other) => {
+            return Err((
+                sources_line,
+                format!(
+                    "\"datasources\" must be an object with one entry per datasource, not {}",
+                    kind(other)
+                ),
+            ))
+        }
+    };
+    let mut datasources = BTreeMap::new();
+    for (name, value) in sources {
+        let line = key_line(text, sources_line.unwrap_or(0), name);
+        let Some(source) = value.as_object() else {
+            let message = if root_key(name) {
+                format!(
+                    "\"{name}\" is inside \"datasources\"; it belongs at the top level \
+                     (is a \"}}\" missing before it?)"
+                )
+            } else {
+                format!(
+                    "datasource \"{name}\" must be an object with \"enabled\", \"CachePath\" \
+                     and \"ImagesPath\", not {}",
+                    kind(value)
+                )
+            };
+            return Err((line, message));
+        };
+        validate_component(name).map_err(|error| {
+            (
+                line,
+                format!("datasource name \"{name}\" cannot be a directory name: {error}"),
+            )
+        })?;
+        let field_line = |field: &str| key_line(text, line.unwrap_or(0), field).or(line);
+        let enabled = match source.get("enabled") {
+            Some(Value::Bool(enabled)) => *enabled,
+            None => return Err((line, format!("datasource \"{name}\": \"enabled\" is missing"))),
+            Some(other) => {
+                return Err((
+                    field_line("enabled"),
+                    format!(
+                        "datasource \"{name}\": \"enabled\" must be true or false (without quotes), not {}",
+                        kind(other)
+                    ),
+                ))
+            }
+        };
+        let remote = |field: &str| -> std::result::Result<String, Problem> {
+            match source.get(field) {
+                Some(Value::String(value)) if value.trim().is_empty() => Err((
+                    field_line(field),
+                    format!("datasource \"{name}\": \"{field}\" is empty"),
+                )),
+                Some(Value::String(value)) => match control_character(value) {
+                    Some(hint) => Err((
+                        field_line(field),
+                        format!("datasource \"{name}\": \"{field}\" {hint}"),
+                    )),
+                    None => Ok(value.clone()),
+                },
+                None => Err((
+                    line,
+                    format!("datasource \"{name}\": \"{field}\" is missing"),
+                )),
+                Some(other) => Err((
+                    field_line(field),
+                    format!(
+                        "datasource \"{name}\": \"{field}\" must be text in double quotes, not {}",
+                        kind(other)
+                    ),
+                )),
+            }
+        };
+        let source = Source {
+            enabled,
+            cache: remote("CachePath")?,
+            images: remote("ImagesPath")?,
+        };
+        datasources.insert(name.clone(), source);
+    }
+    let dir_line = key_line(text, 0, "lastUsedLocalDir");
+    let (last_dir, warning) = match root.get("lastUsedLocalDir") {
+        Some(Value::String(value)) => match control_character(value) {
+            Some(hint) => (
+                PathBuf::new(),
+                Some((
+                    dir_line,
+                    format!("\"lastUsedLocalDir\" {hint}; Open... starts in your home directory"),
+                )),
+            ),
+            None => (expand_home(Path::new(value)), None),
+        },
+        None => (
+            PathBuf::new(),
+            Some((
+                None,
+                "\"lastUsedLocalDir\" is missing at the top level; Open... starts in your home \
+                 directory and adds it when you pick a folder"
+                    .to_string(),
+            )),
+        ),
+        Some(other) => (
+            PathBuf::new(),
+            Some((
+                dir_line,
+                format!(
+                    "\"lastUsedLocalDir\" must be text in double quotes, not {}; Open... starts \
+                     in your home directory",
+                    kind(other)
+                ),
+            )),
+        ),
+    };
+    Ok((
+        Config {
+            datasources,
+            last_dir,
+        },
+        warning,
+    ))
+}
+
+/// Keys of the top level of `rBlink.json`, to recognize one that slipped into
+/// `datasources`.
+fn root_key(name: &str) -> bool {
+    name == "lastUsedLocalDir"
+}
+
+/// A hint when `value` contains a control character, which in practice comes
+/// from a single backslash in a Windows path (`"D:\test"` holds a tab).
+fn control_character(value: &str) -> Option<String> {
+    let c = value.chars().find(|c| c.is_control())?;
+    let name = match c {
+        '\t' => "a tab (written \\t)".to_string(),
+        '\n' => "a line break (written \\n)".to_string(),
+        '\r' => "a carriage return (written \\r)".to_string(),
+        '\u{8}' => "a backspace (written \\b)".to_string(),
+        '\u{c}' => "a form feed (written \\f)".to_string(),
+        other => format!("the control character U+{:04X}", other as u32),
+    };
+    Some(format!(
+        "contains {name}: in JSON a single \"\\\" starts an escape. Write backslashes \
+         twice or use \"/\", for example \"D:\\\\test\" or \"D:/test\""
+    ))
+}
+
+/// What a JSON value is, in words.
+fn kind(value: &Value) -> String {
+    match value {
+        Value::Null => "null".into(),
+        Value::Bool(value) => format!("{value}"),
+        Value::Number(value) => format!("the number {value}"),
+        Value::String(value) => format!("the text {value:?}"),
+        Value::Array(_) => "a list [ ... ]".into(),
+        Value::Object(_) => "an object { ... }".into(),
+    }
+}
+
+/// The 1-based line on which `"key"` followed by `:` first appears at or after
+/// line `after` (1-based; 0 searches from the start).
+fn key_line(text: &str, after: usize, key: &str) -> Option<usize> {
+    let quoted = serde_json::to_string(key).ok()?;
+    text.lines()
+        .enumerate()
+        .skip(after.saturating_sub(1))
+        .find(|(_, line)| {
+            line.match_indices(&quoted)
+                .any(|(at, _)| line[at + quoted.len()..].trim_start().starts_with(':'))
+        })
+        .map(|(index, _)| index + 1)
+}
+
+/// `<path>, line N: message`, the line with its number, and the advice.
+fn located(path: &Path, text: &str, line: Option<usize>, message: &str) -> String {
+    match line.and_then(|n| Some((n, text.lines().nth(n.checked_sub(1)?)?))) {
+        Some((number, source)) => format!(
+            "{}, line {number}: {message}.\n{number:>5} | {source}\n{FIX_ADVICE}",
+            path.display()
+        ),
+        None => format!("{}: {message}. {FIX_ADVICE}", path.display()),
+    }
+}
+
+/// Explains a JSON syntax error in `text` (the content of `path`): the
+/// position, the offending line with a marker under the position, and a hint
+/// for the usual causes.
+pub fn describe_json_error(path: &Path, text: &str, error: &serde_json::Error) -> String {
+    let reason = error.to_string();
+    // serde appends " at line L column C"; the position is shown separately.
+    let reason = reason
+        .rfind(" at line ")
+        .map_or(reason.as_str(), |at| &reason[..at])
+        .to_string();
+    let lines: Vec<&str> = text.lines().collect();
+    let number = error.line().clamp(1, lines.len().max(1));
+    let source = lines.get(number - 1).copied().unwrap_or("");
+    let column = error.column().max(1);
+    // Keep tabs so the marker lines up under the right character.
+    let before: String = source
+        .chars()
+        .take(column - 1)
+        .map(|c| if c == '\t' { '\t' } else { ' ' })
+        .collect();
+    let hint = if reason.contains("invalid escape") {
+        "A single \"\\\" starts an escape in JSON. Write backslashes twice or use \"/\" in \
+         paths, for example \"D:\\\\test\" or \"D:/test\"."
+    } else if reason.contains("control character") {
+        "Text in double quotes must end on the same line; a quote is probably missing."
+    } else if reason.contains("trailing comma") {
+        "Remove the comma after the last entry of the object or list."
+    } else if reason.starts_with("EOF while parsing") {
+        "The file ends too early: a closing \"}\" or \"]\" (or a quote) is missing."
+    } else if reason.contains("key must be a string") {
+        "Keys must be in double quotes, for example \"enabled\": true; single quotes do not work."
+    } else if reason.contains("expected `,` or `}`") || reason.contains("expected `,` or `]`") {
+        "A comma is probably missing at the end of the previous entry (or a quote or bracket)."
+    } else if reason.contains("expected value") || reason.contains("expected ident") {
+        "Text must be in double quotes (not single quotes); true, false and numbers without quotes."
+    } else {
+        "Check the marked spot and the line before it: a missing or extra comma, quote or \
+         bracket is the usual cause."
+    };
+    format!(
+        "{}, line {number}, column {column}: invalid JSON ({reason}).\n{number:>5} | {source}\n      | {before}^\n{hint} {FIX_ADVICE}",
+        path.display()
+    )
 }
 
 pub const FILE_NAME: &str = "rBlink.json";
@@ -297,7 +560,8 @@ mod tests {
     #[test]
     fn shipped_sample_configuration_is_valid() {
         let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("rBlink.json.sample");
-        let config = Config::load(&sample).unwrap();
+        let (config, warnings) = Config::load(&sample).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert!(config.datasources.values().any(|source| source.enabled));
     }
 
@@ -361,6 +625,136 @@ mod tests {
             None
         );
         assert!(!target.join(IMAGE_CACHE_FILE).exists());
+    }
+
+    #[test]
+    fn configuration_errors_name_the_place_in_the_file_and_the_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let load = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            Config::load(&path)
+        };
+        let error = |text: &str| format!("{:#}", load(text).err().expect("an error"));
+        // The customer's file: "}" of datasources missing before lastUsedLocalDir.
+        let customer = r#"{
+  "datasources": {
+    "telescope1": {
+      "enabled": true,
+      "CachePath": "cacheremote:cache/telescope1/",
+      "ImagesPath": "imagesremote:images/telescope1/"
+    },
+    "telescope2": {
+      "enabled": false,
+      "CachePath": "cacheremote:cache/telescope2/",
+      "ImagesPath": "imagesremote:images/telescope2/"
+    },
+  "lastUsedLocalDir": "D:\test"
+  }
+}"#;
+        let message = error(customer);
+        assert!(
+            message.contains(", line 13: \"lastUsedLocalDir\" is inside \"datasources\""),
+            "{message}"
+        );
+        assert!(
+            message.contains("   13 |   \"lastUsedLocalDir\""),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("replace it with a copy of rBlink.json.sample."),
+            "{message}"
+        );
+        // Syntax errors: position, the line with a marker, and a hint.
+        let message = error("{\n  \"datasources\": {},\n  \"lastUsedLocalDir\": \"D:\\x\"\n}");
+        assert!(
+            message.contains("line 3, column 27: invalid JSON (invalid escape)"),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "    3 |   \"lastUsedLocalDir\": \"D:\\x\"\n      |                           ^"
+            ),
+            "{message}"
+        );
+        assert!(message.contains("Write backslashes twice"), "{message}");
+        for (text, hint) in [
+            ("{\"datasources\": {},}", "Remove the comma"),
+            ("{\"datasources\": {}", "The file ends too early"),
+            (
+                "{\"datasources\": {}\n \"lastUsedLocalDir\": \"\"}",
+                "A comma is probably missing",
+            ),
+            ("{'datasources': {}}", "Keys must be in double quotes"),
+            (
+                "{\"datasources\": {\"a\": {\"enabled\": yes}}}",
+                "Text must be in double quotes",
+            ),
+        ] {
+            let message = error(text);
+            assert!(message.contains(hint), "{text}: {message}");
+        }
+        // Content errors name the keys of the file, not Rust types.
+        let source = |body: &str| {
+            format!("{{\"datasources\": {{\"t1\": {{{body}}}}}, \"lastUsedLocalDir\": \"\"}}")
+        };
+        for (body, wanted) in [
+            (
+                r#""CachePath": "a:", "ImagesPath": "b:""#,
+                "datasource \"t1\": \"enabled\" is missing",
+            ),
+            (
+                r#""enabled": "true", "CachePath": "a:", "ImagesPath": "b:""#,
+                "\"enabled\" must be true or false",
+            ),
+            (
+                r#""enabled": true, "ImagesPath": "b:""#,
+                "\"CachePath\" is missing",
+            ),
+            (
+                r#""enabled": true, "CachePath": " ", "ImagesPath": "b:""#,
+                "\"CachePath\" is empty",
+            ),
+            (
+                r#""enabled": true, "CachePath": 5, "ImagesPath": "b:""#,
+                "must be text in double quotes, not the number 5",
+            ),
+            (
+                r#""enabled": true, "CachePath": "a:\tb", "ImagesPath": "b:""#,
+                "contains a tab",
+            ),
+        ] {
+            let message = error(&source(body));
+            assert!(message.contains(wanted), "{body}: {message}");
+            assert!(!message.contains("struct"), "{message}");
+        }
+        assert!(error("[]").contains("must contain one object"));
+        assert!(error("{}").contains("\"datasources\" is missing"));
+        assert!(
+            error("{\"datasources\": {\"t1\": 3}}").contains("datasource \"t1\" must be an object")
+        );
+        // A bad lastUsedLocalDir is only a warning; the rest is used.
+        let good = r#""enabled": true, "CachePath": "a:", "ImagesPath": "b:""#;
+        let with_dir = |dir: &str| {
+            format!("{{\"datasources\": {{\"t1\": {{{good}}}}}, \"lastUsedLocalDir\": {dir}}}")
+        };
+        for (dir, wanted) in [(r#""D:\test""#, "contains a tab"), ("3", "must be text")] {
+            let (config, warnings) = load(&with_dir(dir)).unwrap();
+            assert_eq!(config.datasources.len(), 1);
+            assert_eq!(config.last_dir, PathBuf::new());
+            assert!(
+                warnings.len() == 1 && warnings[0].contains(wanted),
+                "{warnings:?}"
+            );
+        }
+        let (_, warnings) = load(&format!("{{\"datasources\": {{\"t1\": {{{good}}}}}}}")).unwrap();
+        assert!(
+            warnings[0].contains("\"lastUsedLocalDir\" is missing"),
+            "{warnings:?}"
+        );
+        let (config, warnings) = load(&with_dir(r#""D:\\test""#)).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(config.last_dir, PathBuf::from("D:\\test"));
     }
 
     #[test]

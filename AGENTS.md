@@ -42,6 +42,7 @@ All code lives in `src/`. Put new code in the module that owns the responsibilit
 | `process.rs` | Helper executable lookup, `createImageCache --detect-alias-object` (`detect_alias_object`, `ProjectDir`), owned child process execution with output pumping, bounded output, cancellation, rclone progress parsing. |
 | `remote.rs` | rclone remote path joining, Remote Open's parallel clone (`clone_datasources`, `clone_args`, project listing with `lsjson`), `copy` argument construction, four-phase sync. |
 | `sky.rs` | Target-availability astronomy without egui: angle parsing (`parse_angle`), estimated site time zone (`estimated_utc_offset`), tonight's target/Sun/Moon altitudes (`tonight`, `Night`, `Place`), twilight classes (`Light`). |
+| `update.rs` | Release check without egui: GitHub latest-release query (`check`), version comparison (`parse_version`, `newer_release`), platform package (`asset_name`), SHA-256 check against `SHA256SUMS.txt` (`listed_sum`, `file_sum`, `Damaged`), installed-copy detection (`installed`), upgrade start (`start_upgrade`, `CAN_UPGRADE`). |
 | `theme.rs` | Dark theme, colors (`ACCENT`, `MUTED`, `WARNING`, `STRIPE`, `CANVAS`, `DISCARDED_CANVAS`, `DONE_TEXT`, `QUALITY_COLORS`, `DISCARDED_POINT`, `TABLE_SELECTION`), the `dark_panel()` and `dark_dialog()` frames, and `dialog_widgets()` (brighter button text and frames inside dialogs). |
 
 `build.rs` and `build-all.sh` support release builds (see Build and verification);
@@ -484,6 +485,13 @@ request.
   status. Its output is human-readable, not a JSON protocol: show operation
   activity and diagnostics, using indeterminate progress when no reliable
   total is available. Do not invent a four-worker protocol for this tool.
+  When createImageCache (`--detect-alias-object` or generation) exits with
+  an error, its own stderr is part of the error in Diagnostics
+  (`process::Errors::Shown`: the last 40 lines of the retained 16 KiB tail,
+  "(earlier lines left out)" when shortened), because it explains problems
+  such as a broken `createImageCache.json` with the line and a marker.
+  rclone's output is never shown (`Errors::Hidden`: only the exit status
+  and the number of bytes), because it may contain credentials.
 - Reload completed JPEGs after generation. A nonzero generator exit may
   coexist with usable previews (for example when catalogs are absent): report
   the partial failure and make completed previews available, not a false
@@ -567,7 +575,20 @@ request.
   overwritten, nothing is copied without a sample, and each copy is reported
   in Diagnostics ("Created … It contains placeholders; edit it …"). Do not resolve it relative to an arbitrary working
   directory. Updates such as `lastUsedLocalDir` are written back to the file
-  that was found. On missing/invalid config, add a diagnostic at startup
+  that was found. `Config::load` reads the file as plain JSON first, then
+  checks it key by key, and reports problems in the words of the file, never
+  as Rust types: `<path>, line N: <problem>.`, the line itself (with a `^`
+  under the column for syntax errors, `config::describe_json_error`), a hint
+  for the usual causes (single backslash: write `\\` or `/`; trailing or
+  missing comma; missing `}`/`]`; unquoted or single-quoted keys and text;
+  `lastUsedLocalDir` inside `datasources`: a `}` is missing; a tab or other
+  control character in a path), and "Fix the file or replace it with a copy
+  of rBlink.json.sample.". A missing or unusable `lastUsedLocalDir` (not
+  text, or containing a control character) is only a warning in Diagnostics:
+  the rest of the configuration is used and Open... starts in the home
+  directory. The Diagnostics window shows the first line of a message
+  normally and the rest (excerpt, hint) in monospace, so the marker lines
+  up. On missing/invalid config, add a diagnostic at startup
   (shown in the status bar, Diagnostics button highlighted) with the searched
   paths or the path and an actionable error, keep local preview browsing available, and
   disable operations requiring unavailable settings. Do not silently invent
@@ -639,6 +660,38 @@ request.
   pauses autosave until the next decision or a successful save, so the error
   is not repeated every minute; the decisions stay unsaved.
 
+
+### Release check and upgrade
+
+- At every start (never in tests), a detached background thread asks
+  `https://api.github.com/repos/michael-ring/rBlink/releases/latest` (drafts
+  and pre-releases are never offered). If its tag is a newer version than
+  `CARGO_PKG_VERSION` and it has this platform's package
+  (`rblink-<v>-macos-universal.dmg`, `-windows-x86_64-setup.exe`,
+  `-linux-x86_64.tar.gz`) and `SHA256SUMS.txt`, the package is downloaded
+  into the user's Downloads folder (`directories::UserDirs`) as `<name>.part`,
+  checked against the sum, and renamed. A checked file already there is not
+  downloaded again; older downloads are never deleted. Closing rBlink stops
+  the download (`update_cancel`).
+- Being offline, GitHub errors and missing packages are silent. Only a
+  damaged download (sum mismatch; the part file is deleted) is reported in
+  Diagnostics. The status bar shows "Downloading rBlink <v>... n %" on its
+  right while it downloads.
+- An installed copy (macOS app bundle, Windows `%LOCALAPPDATA%\Programs\rBlink`,
+  Linux folder with the bundled createImageCache; `update::installed`) then
+  shows the modal "rBlink <v> is available" with the release notes and
+  where the package is, once no operation runs and no other dialog is open
+  (review keys and autosave pause while it shows). **Later** closes it until
+  the next start (no skipped-version memory). **Upgrade now** (macOS and
+  Windows) saves decisions through the normal close (`Action::Close`), then
+  starts the package (`open` the DMG on macOS, where the user drags rBlink
+  into Applications; run the installer on Windows, where the user clicks
+  through it) and closes rBlink. If the package cannot be started, the
+  error is reported and rBlink stays open. Linux shows the location only.
+  Other copies (development builds) only get a Diagnostics line naming the
+  new version and where it was downloaded.
+- `cargo test live_release_download -- --ignored` exercises the real
+  download (as version 0.0.1) into a temporary directory.
 
 ### Remote Open
 
@@ -933,8 +986,11 @@ and GUI I/O. Put new code in the module that owns the responsibility.
   feature requirements, and support for the intended target platforms first;
   ask before adding a new dependency.
 - Supporting crates approved for this implementation: `anyhow`, `serde`,
-  `serde_json`, `image` (JPEG), `directories`, `rfd`, `whoami`, `walkdir`, and
-  `tempfile`. Together with the egui stack these are listed in `Cargo.toml`.
+  `serde_json`, `image` (JPEG), `directories`, `rfd`, `whoami`, `walkdir`,
+  `tempfile`, and for the release check `ureq` with `rustls` on the `ring`
+  provider (`ring` also computes SHA-256; not `aws-lc-rs`, which needs CMake
+  and NASM for the cross builds). Together with the egui stack these are
+  listed in `Cargo.toml`.
 - Enable only the features actually used and prefer portable implementations.
   Keep `Cargo.lock` checked in for the application.
 - Keep distributed dependencies compatible with the project's license.
@@ -1077,14 +1133,14 @@ the new build after it has exited, with the same arguments as before.
 ### Releases
 
 The repository is `git@github.com:michael-ring/rBlink.git` (public); releases
-are published with the GitHub CLI (`gh`). The current version is 1.4.0
-(`Cargo.toml`, tag `v1.4.0`). A release is made like this:
+are published with the GitHub CLI (`gh`). The current version is 1.5.0
+(`Cargo.toml`, tag `v1.5.0`). A release is made like this:
 
 1. Set `version` in `Cargo.toml` and let a build update `Cargo.lock`
    (`build-all.sh` builds with `--locked`).
 2. Run the baseline checks above.
-3. Empty `dist/` (only with the user's consent; `build-all.sh` never deletes)
-   and run `./build-all.sh`.
+3. Empty `dist/` (the user has given standing permission to clear it; the
+   scripts themselves never delete it) and run `./build-all.sh`.
 4. Run `./package-all.sh` (needs `makensis`: `brew install makensis`). It
    downloads the bundled helpers at pinned versions with pinned SHA-256 sums
    (createImageCache release archives and source from GitHub, rclone from

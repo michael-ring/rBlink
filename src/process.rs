@@ -70,6 +70,7 @@ pub fn detect_alias_object(
         ],
         cancel,
         &|_| {},
+        Errors::Shown,
     )
     .map_err(|error| {
         if cancel.load(Ordering::Relaxed) {
@@ -155,13 +156,27 @@ fn pump(
     })
 }
 
+/// Whether a failing helper's error output (stderr) goes into the error
+/// message. createImageCache's messages are meant for the user (for example
+/// where its configuration file is broken); rclone's output can contain
+/// credentials and stays hidden.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Errors {
+    Hidden,
+    Shown,
+}
+
+/// At most this many of the last stderr lines are shown with [`Errors::Shown`].
+const SHOWN_ERROR_LINES: usize = 40;
+
 pub fn run(
     program: &std::path::Path,
     args: &[OsString],
     cancel: &AtomicBool,
     activity: &dyn Fn(String),
+    errors: Errors,
 ) -> Result<Vec<u8>> {
-    execute(program, args, cancel, activity, &|_| {}, true)
+    execute(program, args, cancel, activity, &|_| {}, true, errors)
 }
 
 pub fn stream(
@@ -169,8 +184,9 @@ pub fn stream(
     args: &[OsString],
     cancel: &AtomicBool,
     activity: &dyn Fn(String),
+    errors: Errors,
 ) -> Result<()> {
-    execute(program, args, cancel, activity, &|_| {}, false).map(|_| ())
+    execute(program, args, cancel, activity, &|_| {}, false, errors).map(|_| ())
 }
 
 /// Like [`stream`], also reporting each parsed rclone stats line to `stats`.
@@ -181,7 +197,16 @@ pub fn transfer(
     activity: &dyn Fn(String),
     stats: &dyn Fn(&TransferStats),
 ) -> Result<()> {
-    execute(program, args, cancel, activity, stats, false).map(|_| ())
+    execute(
+        program,
+        args,
+        cancel,
+        activity,
+        stats,
+        false,
+        Errors::Hidden,
+    )
+    .map(|_| ())
 }
 
 fn execute(
@@ -191,6 +216,7 @@ fn execute(
     activity: &dyn Fn(String),
     on_stats: &dyn Fn(&TransferStats),
     capture: bool,
+    errors: Errors,
 ) -> Result<Vec<u8>> {
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     let mut command = Command::new(program);
@@ -281,11 +307,38 @@ fn execute(
         bail!("{failure}")
     }
     if !exit.success() {
+        let name = program.file_name().unwrap_or_default().to_string_lossy();
+        if errors == Errors::Shown {
+            if let Some(text) = shown_errors(&tail) {
+                bail!("{name} exited with {exit}. Its message:\n{text}");
+            }
+        }
         // Keep secrets out of UI/logs; expose status and identify the failing tool.
-        bail!("{} exited with {exit}; check its configuration and access permissions ({} bytes of diagnostic output)",
-            program.file_name().unwrap_or_default().to_string_lossy(), tail.len());
+        bail!("{name} exited with {exit}; check its configuration and access permissions ({} bytes of diagnostic output)",
+            tail.len());
     }
     Ok(output)
+}
+
+/// The last [`SHOWN_ERROR_LINES`] lines of a helper's stderr tail, without a
+/// line cut off at the start of the tail; `None` when it printed nothing.
+fn shown_errors(tail: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(tail);
+    let text = if tail.len() >= TAIL_LIMIT {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        &text
+    };
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    if lines.iter().all(|line| line.trim().is_empty()) {
+        return None;
+    }
+    let skipped = lines.len().saturating_sub(SHOWN_ERROR_LINES);
+    let mut shown = lines[skipped..].join("\n");
+    if skipped > 0 || tail.len() >= TAIL_LIMIT {
+        shown = format!("(earlier lines left out)\n{shown}");
+    }
+    Some(shown)
 }
 
 /// One rclone `--stats` report, parsed from its JSON log.
@@ -502,7 +555,8 @@ mod tests {
             std::path::Path::new("nonexistent-rblink-helper"),
             &[],
             &cancel,
-            &|_| {}
+            &|_| {},
+            Errors::Hidden
         )
         .is_err());
         cancel.store(true, Ordering::Relaxed);
@@ -510,7 +564,8 @@ mod tests {
             std::path::Path::new("nonexistent-rblink-helper"),
             &[],
             &cancel,
-            &|_| {}
+            &|_| {},
+            Errors::Hidden
         )
         .unwrap_err()
         .to_string()
@@ -539,9 +594,42 @@ mod tests {
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let output = run(program, &["-c".into(),
             "i=0; while [ \"$i\" -lt 2000 ]; do printf 'output\\n'; printf 'diagnostic\\n' >&2; i=$((i+1)); done".into()],
-            &cancel, &|_| {}).unwrap();
+            &cancel, &|_| {}, Errors::Hidden).unwrap();
         assert_eq!(output.len(), 14000);
-        assert!(run(program, &["-c".into(), "exit 3".into()], &cancel, &|_| {}).is_err());
+        assert!(run(
+            program,
+            &["-c".into(), "exit 3".into()],
+            &cancel,
+            &|_| {},
+            Errors::Hidden
+        )
+        .is_err());
+        // Hidden: only the status and the size; shown: the helper's own words.
+        let failing = |errors| {
+            format!("{:#}", run(program, &["-c".into(),
+                "printf 'warning one\\n' >&2; printf 'invalid JSON in x.json at line 3\\n  3 | bad\\n' >&2; exit 1".into()],
+                &cancel, &|_| {}, errors).unwrap_err())
+        };
+        let hidden = failing(Errors::Hidden);
+        assert!(
+            !hidden.contains("invalid JSON") && hidden.contains("bytes of diagnostic output"),
+            "{hidden}"
+        );
+        let shown = failing(Errors::Shown);
+        assert!(
+            shown
+                .contains("Its message:\nwarning one\ninvalid JSON in x.json at line 3\n  3 | bad"),
+            "{shown}"
+        );
+        // Long output: only the last lines, marked as shortened.
+        let long = format!("{:#}", run(program, &["-c".into(),
+            "i=0; while [ \"$i\" -lt 100 ]; do echo \"line $i\" >&2; i=$((i+1)); done; exit 2".into()],
+            &cancel, &|_| {}, Errors::Shown).unwrap_err());
+        assert!(
+            long.contains("(earlier lines left out)\nline 60\n") && long.ends_with("line 99"),
+            "{long}"
+        );
+        assert!(!long.contains("line 59"));
         let c = cancel.clone();
         let timer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
@@ -552,7 +640,8 @@ mod tests {
             program,
             &["-c".into(), "while :; do :; done".into()],
             &cancel,
-            &|_| {}
+            &|_| {},
+            Errors::Hidden
         )
         .unwrap_err()
         .to_string()
