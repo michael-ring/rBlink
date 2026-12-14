@@ -11,7 +11,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-CIC_VERSION="1.0.1"
+CIC_VERSION="1.1.1"
 CIC_URL="https://github.com/michael-ring/createImageCache/releases/download/v$CIC_VERSION"
 CIC_SOURCE_URL="https://github.com/michael-ring/createImageCache/archive/refs/tags/v$CIC_VERSION.tar.gz"
 RCLONE_VERSION="1.76.1"
@@ -20,11 +20,11 @@ RCLONE_COPYING_URL="https://raw.githubusercontent.com/rclone/rclone/v$RCLONE_VER
 
 # file:sha256 of every download.
 DOWNLOADS=(
-    "createImageCache-$CIC_VERSION-aarch64-apple-darwin.tar.gz:555bd4ab391c59b4944ff56827f3f6d082c0b569765ffe9e9960bbd0f21a8186"
-    "createImageCache-$CIC_VERSION-x86_64-apple-darwin.tar.gz:2feb092816ed4d17a323ab9b40c520f43a13ef3aa1d524837794d787e0218be8"
-    "createImageCache-$CIC_VERSION-x86_64-unknown-linux-gnu.tar.gz:e45e7fc558ebbefa4bf49f33737520424c292ec71275f902dc5329dbdb8a3ab4"
-    "createImageCache-$CIC_VERSION-x86_64-pc-windows-gnu.zip:7785cd85ce795c81e0aea01c87e5ae483d9ec10bafbace77e6aaa2cf8838ff05"
-    "createImageCache-$CIC_VERSION-source.tar.gz:2ae5b5a44060e5a54925733aaac187b4532a9dffcf58969c151449607d8cb721"
+    "createImageCache-$CIC_VERSION-aarch64-apple-darwin.tar.gz:9d1af55f92937fe4955681ec0502ffbf16ffc03e2b524f225d1a17e0136de908"
+    "createImageCache-$CIC_VERSION-x86_64-apple-darwin.tar.gz:7cc12c166322e05ead6784164e5b29eb448a9265a7cd4907caedbcf5dccb2344"
+    "createImageCache-$CIC_VERSION-x86_64-unknown-linux-gnu.tar.gz:423cf9fdd87e43e16f74e3a93001c0bb219f307828b7209a8091fb95f282b52a"
+    "createImageCache-$CIC_VERSION-x86_64-pc-windows-gnu.zip:7337d6c5ca99b266f0dccc2c18cb0b127a8b41983779c40ff94516b61cd20a28"
+    "createImageCache-$CIC_VERSION-source.tar.gz:89610fe5941c144ff8f8ae8e0ca041280f83ae4e97a06174ba476b84db92b2b4"
     "rclone-v$RCLONE_VERSION-osx-arm64.zip:f8a11796fca19cf93e8f2ea9975c63ce976b48975af3f3ccf734441479eac292"
     "rclone-v$RCLONE_VERSION-osx-amd64.zip:e87e6578a46f1f4fc6c47f06cc998b738c6ef4499ead8409f1a85fef63386213"
     "rclone-v$RCLONE_VERSION-linux-amd64.zip:76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31"

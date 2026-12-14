@@ -79,9 +79,10 @@ The window, top to bottom:
   (hh:mm; groups whose frames are all discarded are left out), with **Target
   availability** beside them: tonight's altitude of the target and the Moon
   at the site, with twilight shading, in site time estimated from the
-  longitude; and **Frame quality**: two graphs for the selected frame's
-  filter and exposure time, star count with eccentricity and HFR with
-  ADUMedian, over all frames of that group in exposure order, each line
+  longitude; and **Frame quality**: three graphs for the selected frame's
+  filter and exposure time, star count with eccentricity, HFR with
+  ADUMedian, and PSFSignalWeight (written by createImageCache 1.1 and later),
+  over all frames of that group in exposure order, each line
   scaled to its own range, in colors chosen for red-green color blindness
   with the second line dashed (discarded frames are crosses, the selected frame
   is marked, a click selects a frame and switches the filter if needed).

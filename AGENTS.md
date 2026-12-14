@@ -34,7 +34,7 @@ All code lives in `src/`. Put new code in the module that owns the responsibilit
 |---|---|
 | `main.rs` | Parses the command line (`parse_args` into `app::Options`) and starts eframe (1280x900 window). `#![forbid(unsafe_code)]`. |
 | `app.rs` | `App` state, egui layout (toolbar, preview canvas, info panel with frame statistics, target availability and frame-quality graphs (`quality_graphs`, `quality_graph`, `QUALITY_PANELS`), table, filter row, status bar, dialogs: progress modal for open and sync, Remote Open's clone dialog and project tree with `project_row` and its statistics area `project_statistics`, delete confirmation `delete_dialog_ui` with `remaining_after_delete`; actions `PrepareDelete`/`Delete`), keyboard handling, filter handling (`set_filter`, `pinned`, `preset_filter`), background `Action`/`Event` plumbing (`ProgressDialog`), Remote Open session memory (`cloned`), star alignment state and drawing (`reference`, `alignments`, `default_reference`, `draw_preview`; decode-worker `ImageRequest`/`StarCache`), texture cache, zoom geometry (`image_rect`, `preview_viewport`), canvas color (`canvas_fill`), headless GUI tests. |
-| `model.rs` | `FIELDS` (34 metadata fields), `COLUMNS` (14 table columns), `Decision`, `Orientation`, `Frame` (with `original`, the linked FITS file), `Filter`, `status_key`, `overview`/`overview_by`/`OverviewRow`, `quality_graphs`/`QualityGraph`/`QUALITY_FIELDS`, `integration_seconds`, `hours_minutes`, value display rules. |
+| `model.rs` | `FIELDS` (35 metadata fields), `COLUMNS` (14 table columns), `Decision`, `Orientation`, `Frame` (with `original`, the linked FITS file), `Filter`, `status_key`, `overview`/`overview_by`/`OverviewRow`, `quality_graphs`/`QualityGraph`/`QUALITY_FIELDS`, `integration_seconds`, `hours_minutes`, value display rules. |
 | `align.rs` | Star alignment without egui: star detection on a half-size grey preview (`detect_stars`, `Star`), triangle matching and rigid fit (`align`, `Transform`). |
 | `cache.rs` | Recursive JPEG/FITS discovery, single-target (`Target`: Alias + Object) loading, JPEG COM JSON metadata parsing and completeness check (`has_all_fields`), dataset loading from one or more directories with progress (`load_with_progress`), sorting, FITS preview completeness check (`incomplete_previews`), unprocessed-preview count for Remote Open (`unprocessed_previews`), FITS-original links for Delete (`link_originals`), bounded JPEG decoding with orientation. |
 | `status.rs` | Per-project `status-<user>.json` load/set/save, removal of `OBSOLETE_FIELDS` on save, other-reviewer aggregation, dirty tracking, external-change detection, decision count (`decision_count`). |
@@ -288,14 +288,20 @@ add the bundled createImageCache and rclone.
   selected frame (for example the L 300s frames while an L 300s frame is
   selected); no other groups are shown. Without a selection it says "Select
   a frame to see the quality of its filter".
-  - Two graphs, each 90 px high (`QUALITY_GRAPH_HEIGHT`, `QUALITY_PANELS`):
-    first DetectedStars and Eccentricity, then HFR and ADUMedian, labelled
-    like the statistics row ("Oiii 600s"). Colors must stay distinguishable
-    with red-green color blindness: Okabe-Ito colors (`theme::QUALITY_COLORS`;
-    stars sky blue, eccentricity orange, HFR yellow, median reddish purple),
-    and the second line of each graph is dashed. A legend with drawn line
-    samples (the bundled fonts have no line or cross symbols) names the four
-    lines in this order (`model::QUALITY_FIELDS`) and the discard marker.
+  - Three graphs, each 90 px high (`QUALITY_GRAPH_HEIGHT`, `QUALITY_PANELS`):
+    first DetectedStars and Eccentricity, then HFR and ADUMedian, then
+    PSFSignalWeight alone (legend "SignalWeight"), labelled like the
+    statistics row ("Oiii 600s"). Colors must stay distinguishable with
+    red-green color blindness: Okabe-Ito colors (`theme::QUALITY_COLORS`;
+    stars sky blue, eccentricity orange, HFR yellow, median reddish purple,
+    signal weight bluish green), and the second line of each two-line graph
+    is dashed. A legend with drawn line samples (the bundled fonts have no
+    line or cross symbols) names the five lines in this order
+    (`model::QUALITY_FIELDS` is median, HFR, eccentricity, stars, signal
+    weight; the legend follows `QUALITY_PANELS`) and the discard marker.
+    `PSFSignalWeight` is written by createImageCache 1.1 and later; previews
+    without it lack one of the 35 fields, so opening their FITS folder
+    regenerates the metadata, and other previews just leave the graph empty.
   - All frames of that group, whatever the table filter, evenly spaced in
     `ExposureStart` order (ties by path). Each line is scaled to its own
     minimum and maximum within the group (equal values: middle); no axis
@@ -413,7 +419,7 @@ request.
   nor object directory itself: if `createImageCache` is missing or detects
   nothing, the open fails with that error. It runs the generator (`--basedir
   <dir> --targetdir <cache-root>`) only if a FITS file has no
-  `<FITS stem>.jpg` there or the preview lacks a key of the 34 fields (`null`
+  `<FITS stem>.jpg` there or the preview lacks a key of the 35 fields (`null`
   values count as present, matching `createImageCache`'s own completeness
   rule); if every preview is complete, no generation runs. After the check
   (and any generation), load that project directory, not the selected
@@ -431,7 +437,7 @@ request.
   selection, zoom focus and textures come only from the new target's
   directories. Reload and **Sync all** reload the same set of directories.
 - A preview is supported only if its COM JSON object contains `Object`,
-  `FilterName`, and `ExposureStart`. Missing fields among the 34 known ones
+  `FilterName`, and `ExposureStart`. Missing fields among the 35 known ones
   are filled with `null`; unknown extra fields are kept.
 - After sorting by FilterName, Duration and ExposureStart, ties break by path.
   A load holds one target, so Object is not a sort key.
@@ -472,7 +478,7 @@ request.
   the frame, set by `createImageCache`. It is not a table column. Previews
   without it load with `Alias` = `null`; never derive it from directory names
   or `Telescope`.
-- Keep all 34 `createImageCache` fields in the image model even though only the
+- Keep all 35 `createImageCache` fields in the image model even though only the
   specified 12 metadata columns are displayed. Missing, null, blank, or
   non-finite numeric values display empty; legitimate zero remains a value.
   Do not substitute filenames or guessed values for missing metadata.
@@ -984,7 +990,7 @@ metadata in JPEG comment (COM) segments:
   current-user-only upload, and protection against overwriting dirty decisions.
 - The info-panel statistics omit groups without not-discarded frames. The
   quality graphs show only the selected frame's filter and exposure time, in
-  two graphs (stars and eccentricity; HFR and median) with all its frames,
+  three graphs (stars and eccentricity; HFR and median; signal weight) with all its frames,
   discarded ones marked; a click on a frame the filter hides switches to
   Discarded or Not discarded and selects it.
 - Star alignment recovers synthetic shifts and rotations, rejects unrelated
@@ -1040,8 +1046,8 @@ the new build after it has exited, with the same arguments as before.
 ### Releases
 
 The repository is `git@github.com:michael-ring/rBlink.git` (public); releases
-are published with the GitHub CLI (`gh`). The current version is 1.2.0
-(`Cargo.toml`, tag `v1.2.0`). A release is made like this:
+are published with the GitHub CLI (`gh`). The current version is 1.3.0
+(`Cargo.toml`, tag `v1.3.0`). A release is made like this:
 
 1. Set `version` in `Cargo.toml` and let a build update `Cargo.lock`
    (`build-all.sh` builds with `--locked`).

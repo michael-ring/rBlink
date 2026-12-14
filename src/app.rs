@@ -21,9 +21,9 @@ const TABLE_ROW_HEIGHT: f32 = 27.0;
 const INFO_PANEL_WIDTH: f32 = 550.0;
 /// Height of one frame-quality graph.
 const QUALITY_GRAPH_HEIGHT: f32 = 90.0;
-/// The two graphs per group, as indices into `model::QUALITY_FIELDS`: star
-/// count and eccentricity, then HFR and median.
-const QUALITY_PANELS: [&[usize]; 2] = [&[3, 2], &[1, 0]];
+/// The graphs of the selected group, as indices into `model::QUALITY_FIELDS`:
+/// star count and eccentricity, then HFR and median, then the PSF signal weight.
+const QUALITY_PANELS: [&[usize]; 3] = [&[3, 2], &[1, 0], &[4]];
 /// Font size of the frame statistics (the small text style is 11).
 const STATISTICS_FONT_SIZE: f32 = 14.0;
 /// Unsaved decisions are saved automatically after this long...
@@ -2321,7 +2321,7 @@ impl App {
             // cross symbols.
             for panel in QUALITY_PANELS {
                 for (position, field) in panel.iter().enumerate() {
-                    let name = ["Median", "HFR", "Eccentricity", "Stars"][*field];
+                    let name = ["Median", "HFR", "Eccentricity", "Stars", "SignalWeight"][*field];
                     let color = theme::QUALITY_COLORS[*field];
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(18.0, 10.0), Sense::hover());
                     let ends = [rect.left_center(), rect.right_center()];
@@ -5208,20 +5208,27 @@ mod tests {
             "Select a frame to see the quality of its filter"
         ));
         assert_eq!(plots, 0);
-        // An R frame selected: only the two R graphs.
+        // An R frame selected: only the three R graphs.
         app.selected = Some(of(&app, "R")[0].clone());
         let (texts, plots) = shown(&mut app);
         assert!(has(&texts, "R 120s"));
         assert!(!has(&texts, "Oiii 600s") && !has(&texts, "HaOiii 600s"));
-        assert_eq!(plots, 2);
-        for legend in ["Stars", "Eccentricity", "HFR", "Median", "discarded"] {
+        assert_eq!(plots, QUALITY_PANELS.len());
+        for legend in [
+            "Stars",
+            "Eccentricity",
+            "HFR",
+            "Median",
+            "SignalWeight",
+            "discarded",
+        ] {
             assert!(has(&texts, legend), "{legend}");
         }
         // The earlier Oiii frame selected: the Oiii graphs, with both frames.
         app.selected = Some(earlier.clone());
         let (texts, plots) = shown(&mut app);
         assert!(has(&texts, "Oiii 600s") && !has(&texts, "R 120s"));
-        assert_eq!(plots, 2);
+        assert_eq!(plots, QUALITY_PANELS.len());
         // Under Not discarded, picking the discarded later frame switches to
         // Discarded and selects it there; nothing is pinned.
         let label = texts.iter().find(|(t, _)| t == "Oiii 600s").unwrap().1;

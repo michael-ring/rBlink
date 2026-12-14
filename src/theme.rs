@@ -16,14 +16,16 @@ pub const STRIPE: Color32 = Color32::from_rgb(25, 30, 38);
 /// Frame for the dark review panels (image table and frame info), matching the
 /// dark preview canvas with a subtle border.
 /// Line colors of the frame-quality graphs, in `model::QUALITY_FIELDS` order:
-/// ADUMedian, HFR, Eccentricity, DetectedStars. Okabe-Ito colors, which stay
-/// distinguishable with red-green color blindness; each graph pairs a blue or
-/// yellow line with an orange or purple one, and the second line is dashed.
-pub const QUALITY_COLORS: [Color32; 4] = [
+/// ADUMedian, HFR, Eccentricity, DetectedStars, PSFSignalWeight. Okabe-Ito
+/// colors, which stay distinguishable with red-green color blindness; each
+/// two-line graph pairs a blue or yellow line with an orange or purple one,
+/// and the second line is dashed. The signal weight has a graph of its own.
+pub const QUALITY_COLORS: [Color32; 5] = [
     Color32::from_rgb(204, 121, 167), // reddish purple
     Color32::from_rgb(240, 228, 66),  // yellow
     Color32::from_rgb(230, 159, 0),   // orange
     Color32::from_rgb(86, 180, 233),  // sky blue
+    Color32::from_rgb(0, 158, 115),   // bluish green
 ];
 /// Discarded frames in the frame-quality graphs: a cross, recognisable by its
 /// shape, in Okabe-Ito vermillion.

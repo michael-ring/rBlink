@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use serde_json::{Map, Value};
 
 /// The metadata fields written by `createImageCache`, in its order.
-pub const FIELDS: [&str; 34] = [
+pub const FIELDS: [&str; 35] = [
     "FilterName",
     "ExposureStart",
     "Duration",
@@ -17,6 +17,8 @@ pub const FIELDS: [&str; 34] = [
     "HFR",
     "FWHM",
     "Eccentricity",
+    // createImageCache's approximation of PixInsight's PSF Signal Weight.
+    "PSFSignalWeight",
     "GuidingRMSArcSec",
     "GuidingRMSRAArcSec",
     "GuidingRMSDECArcSec",
@@ -282,7 +284,13 @@ pub fn last_exposure_date(frames: &[Frame]) -> Option<String> {
 }
 
 /// The quality values plotted per frame, in this order.
-pub const QUALITY_FIELDS: [&str; 4] = ["ADUMedian", "HFR", "Eccentricity", "DetectedStars"];
+pub const QUALITY_FIELDS: [&str; 5] = [
+    "ADUMedian",
+    "HFR",
+    "Eccentricity",
+    "DetectedStars",
+    "PSFSignalWeight",
+];
 
 /// One frame of a quality graph.
 #[derive(Clone, Debug, PartialEq)]
@@ -290,7 +298,7 @@ pub struct QualityPoint {
     pub path: PathBuf,
     pub discarded: bool,
     /// The [`QUALITY_FIELDS`] values; `None` when missing or not a number.
-    pub values: [Option<f64>; 4],
+    pub values: [Option<f64>; 5],
 }
 
 /// The frames of one filter and exposure time, in exposure order.
@@ -302,7 +310,7 @@ pub struct QualityGraph {
 
 impl QualityGraph {
     /// Lowest and highest value of each quality field over the graph's frames.
-    pub fn ranges(&self) -> [Option<(f64, f64)>; 4] {
+    pub fn ranges(&self) -> [Option<(f64, f64)>; 5] {
         std::array::from_fn(|field| {
             self.points
                 .iter()
@@ -401,7 +409,7 @@ mod tests {
         );
         assert_eq!(display_value(&map["Duration"]), "0");
         assert_eq!(display_value(&Value::Null), "");
-        assert_eq!(FIELDS.len(), 34);
+        assert_eq!(FIELDS.len(), 35);
         let dated = |start: Value| Frame {
             path: PathBuf::from("a.jpg"),
             metadata: json!({ "ExposureStart": start })
@@ -430,7 +438,8 @@ mod tests {
         assert_eq!(Decision::Discarded.symbol(), "\u{2718}");
         assert_eq!(Decision::Discarded.display(), "\u{2716}");
         assert_eq!(Decision::Kept.display(), Decision::Kept.symbol());
-        assert_eq!(FIELDS[19..21], ["Telescope", "Alias"]);
+        assert_eq!(FIELDS[12..14], ["Eccentricity", "PSFSignalWeight"]);
+        assert_eq!(FIELDS[20..22], ["Telescope", "Alias"]);
         let stat = |filter: &str, duration: Value, own: Decision| Frame {
             path: PathBuf::from("a.jpg"),
             metadata: json!({ "FilterName": filter, "Duration": duration })
@@ -485,6 +494,9 @@ mod tests {
                 .insert("HFR".into(), json!(1.5 + index as f64));
         }
         timed[3].metadata.insert("HFR".into(), json!("n/a"));
+        timed[0]
+            .metadata
+            .insert("PSFSignalWeight".into(), json!(1234.5));
         let graphs = quality_graphs(&timed, |_| true);
         let labels: Vec<_> = graphs
             .iter()
@@ -524,6 +536,11 @@ mod tests {
         assert_eq!(ha600.points[0].values[1], None);
         assert_eq!(ha600.ranges()[1], Some((1.5, 3.5)));
         assert_eq!(ha600.ranges()[0], None);
+        // The signal weight is the fifth value; frames without it leave gaps.
+        assert_eq!(QUALITY_FIELDS[4], "PSFSignalWeight");
+        assert_eq!(ha600.points[2].values[4], Some(1234.5));
+        assert_eq!(ha600.points[0].values[4], None);
+        assert_eq!(ha600.ranges()[4], Some((1234.5, 1234.5)));
         // Counting by another rule keeps every group, with 0 where none counts.
         let only_new = overview_by(&frames, |frame| frame.own == Decision::New);
         assert_eq!(
