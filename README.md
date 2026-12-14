@@ -61,7 +61,7 @@ other objects or telescopes are skipped and reported in Diagnostics.
 
 The window, top to bottom:
 
-- **Toolbar**: Open..., Remote Open..., Save decisions, Reload, Sync all,
+- **Toolbar**: Open..., Remote Open..., Sync all,
   Sync project, Align stars, Set as reference, Delete, Cancel (while an
   operation runs) and Diagnostics (n).
 - **Preview** on the left. Click it to toggle fit and 1:1 (one JPEG pixel per
@@ -99,6 +99,7 @@ Keys (when the table has focus; any click returns focus to it):
 |---|---|
 | Up / Down | Keep the current frame (unless it is discarded), then move to the previous/next row |
 | X | Toggle the current frame between kept and discarded |
+| C (hold) | Show the best frame of the same filter and exposure time (most detected stars, then lowest HFR, not discarded), star-aligned; release to return |
 
 A newly loaded target starts with the **New** filter while some frames have
 no decision of yours, otherwise with **Not discarded**. Deciding never removes
@@ -106,15 +107,15 @@ a frame from the list; the list is recalculated only when you pick a filter
 (also the active one again) or load something. The statistics update
 immediately.
 
-Decisions are saved with **Save decisions**, before every other operation
-except Reload, on exit, and automatically about a minute after the last
+Decisions are saved automatically: before every operation, on exit, and
+about a minute after the last
 unsaved decision once you pause for two seconds, in each project's
 `status-<username>.json`. Other
-reviewers' decisions are read-only. A status file that changed on disk since
-it was loaded is not overwritten; reload first. Saving also removes the
+reviewers' decisions are read-only. If another program (a second rBlink, a
+sync tool) changed your status file meanwhile, your unsaved decisions are
+merged into its new content, and Diagnostics says so. Saving also removes the
 obsolete `statusothers` and `startrails` fields written by older versions;
-entries are never removed. **Reload** can discard unsaved decisions after
-confirmation. Frames whose decisions cannot be saved (unreadable status
+entries are never removed. Frames whose decisions cannot be saved (unreadable status
 file, missing or duplicate identity) are read-only: Up/Down still move.
 
 New diagnostics never open the Diagnostics window by themselves; the button

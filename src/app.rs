@@ -45,7 +45,6 @@ const INFO_STATISTICS_ROWS: usize = 14;
 #[derive(Clone)]
 enum Action {
     Open(PathBuf),
-    Reload,
     Save,
     /// Remote Open: clone the given datasources, then count unprocessed previews.
     RemoteOpen(Vec<remote::CloneTarget>),
@@ -306,6 +305,8 @@ enum Event {
     Clone(usize, remote::CloneEvent),
     Finished {
         statuses: status::Statuses,
+        /// Messages about own status files merged with external changes.
+        merged: Vec<String>,
         result: std::result::Result<Outcome, String>,
     },
     Image(PathBuf, std::result::Result<image::RgbaImage, String>),
@@ -403,6 +404,8 @@ pub struct App {
     alignments: std::collections::HashMap<PathBuf, Option<align::Transform>>,
     /// Frame whose alignment the worker is computing.
     aligning: Option<PathBuf>,
+    /// C is held: the canvas shows the comparison frame (`comparison_frame`).
+    comparing: bool,
     image_worker: Option<JoinHandle<()>>,
     /// Single-slot requests to the statistics thread: project directory and user.
     stats_requests: Option<mpsc::SyncSender<(PathBuf, Option<String>)>>,
@@ -440,7 +443,6 @@ pub struct App {
     allow_close: bool,
     close_prompt: bool,
     folder_dialog: bool,
-    reload_prompt: bool,
     progress_dialog: Option<ProgressDialog>,
     /// Explicit `createImageCache` path from `--create-image-cache`.
     create_image_cache: Option<PathBuf>,
@@ -611,6 +613,7 @@ impl App {
             align_stars: true,
             reference: None,
             alignments: Default::default(),
+            comparing: false,
             aligning: None,
             image_worker: Some(image_worker),
             stats_requests: Some(stats_requests),
@@ -639,7 +642,6 @@ impl App {
             allow_close: false,
             close_prompt: false,
             folder_dialog: false,
-            reload_prompt: false,
             progress_dialog: None,
             create_image_cache,
             night: None,
@@ -723,10 +725,10 @@ impl App {
         let cancel = self.cancel.clone();
         let known = self.cloned.clone();
         self.worker = Some(std::thread::spawn(move || {
+            // Own status files another program changed, merged while saving.
+            let mut merged = vec![];
             let result = (|| -> Result<Outcome> {
-                if !matches!(action, Action::Reload) {
-                    status::save(&mut statuses, user.as_deref())?;
-                }
+                merged = status::save(&mut statuses, user.as_deref())?;
                 let activity = |message| {
                     let _ = tx.try_send(Event::Activity(message));
                     ctx.request_repaint();
@@ -737,16 +739,6 @@ impl App {
                 };
                 match action {
                     Action::Save => Ok(Outcome::Saved),
-                    Action::Reload => {
-                        anyhow::ensure!(!root.is_empty(), "no preview directory is open");
-                        let dataset = cache::load_with_progress(
-                            &root,
-                            user.as_deref(),
-                            &cancel,
-                            &|_, _, _| {},
-                        )?;
-                        Ok(Outcome::Loaded(root, dataset))
-                    }
                     Action::Close => Ok(Outcome::Close),
                     Action::PrepareDelete(files) => {
                         let mut plan = DeletePlan::default();
@@ -1010,7 +1002,11 @@ impl App {
                 }
             })()
             .map_err(|error| format!("{error:#}"));
-            let _ = tx.send(Event::Finished { statuses, result });
+            let _ = tx.send(Event::Finished {
+                statuses,
+                merged,
+                result,
+            });
             ctx.request_repaint();
         }));
     }
@@ -1135,7 +1131,11 @@ impl App {
                         }
                     }
                 }
-                Event::Finished { statuses, result } => {
+                Event::Finished {
+                    statuses,
+                    merged,
+                    result,
+                } => {
                     self.busy = false;
                     self.progress_dialog = None;
                     self.clone_dialog = None;
@@ -1146,6 +1146,13 @@ impl App {
                         }
                     }
                     self.dataset.statuses = statuses;
+                    if !merged.is_empty() {
+                        // Decisions another program wrote are shown, too.
+                        status::refresh(&mut self.dataset.frames, &self.dataset.statuses);
+                        for message in merged {
+                            self.error(message);
+                        }
+                    }
                     match result {
                         Ok(Outcome::Saved) => {
                             self.autosave_paused = false;
@@ -1216,7 +1223,7 @@ impl App {
                             }
                             let mut dataset = dataset;
                             if same_target && !self.opening {
-                                // Reload and sync keep the originals linked by the FITS open;
+                                // Syncs keep the originals linked by the FITS open;
                                 // an Open... only has the links it found itself.
                                 let known: std::collections::HashMap<&PathBuf, &PathBuf> = self
                                     .dataset
@@ -1234,8 +1241,8 @@ impl App {
                             self.dataset = dataset;
                             self.root = root;
                             self.pinned.clear();
-                            // A different target gets its default reference; a reload
-                            // keeps the chosen one while it still exists.
+                            // A different target gets its default reference; loading the
+                            // same target again keeps the chosen one while it still exists.
                             let keep = same_target
                                 && self.reference.as_ref().is_some_and(|reference| {
                                     self.dataset.frames.iter().any(|f| &f.path == reference)
@@ -1319,7 +1326,6 @@ impl App {
         };
         let blocked = self.busy
             || self.autosave_paused
-            || self.reload_prompt
             || self.close_prompt
             || self.folder_dialog
             || self.remote_tree.is_some()
@@ -1906,13 +1912,14 @@ impl App {
             // A click elsewhere (toolbar, filters, empty space) returns focus to the table.
             self.table_focused = true;
         }
+        // Comparison applies only while review keys do; set again below.
+        self.comparing = false;
         if self.busy
             || self.remote_tree.is_some()
             || self.delete_plan.is_some()
             || self.clone_dialog.is_some()
             || self.folder_dialog
             || self.close_prompt
-            || self.reload_prompt
         {
             return;
         }
@@ -1926,6 +1933,13 @@ impl App {
         if ctx.memory(|memory| memory.focused()) != Some(table) {
             ctx.memory_mut(|memory| memory.request_focus(table));
         }
+        // Holding C shows the comparison frame; releasing it shows the
+        // selected frame again. Shift is ignored, other modifiers are not C.
+        self.comparing = ctx.input(|input| {
+            let modifiers = input.modifiers;
+            input.key_down(Key::C)
+                && !(modifiers.ctrl || modifiers.alt || modifiers.command || modifiers.mac_cmd)
+        });
         // Handle every queued key press in order, so fast key repeats are not collapsed.
         let mut keys = vec![];
         ctx.input_mut(|input| {
@@ -1973,8 +1987,11 @@ impl App {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            // A missing or invalid start directory silently becomes the home directory.
+            let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+            let start = config::dialog_start_directory(directory.as_deref(), home.as_deref());
             let mut dialog = rfd::FileDialog::new().set_title("Open preview or FITS directory");
-            if let Some(path) = directory {
+            if let Some(path) = start {
                 dialog = dialog.set_directory(path);
             }
             let path = dialog.pick_folder();
@@ -2035,26 +2052,6 @@ impl App {
                 .clicked()
             {
                 self.remote_open(ctx);
-            }
-            ui.separator();
-            if ui
-                .add_enabled(!self.busy, egui::Button::new("Save decisions"))
-                .clicked()
-            {
-                self.start(Action::Save, ctx);
-            }
-            if ui
-                .add_enabled(
-                    !self.busy && !self.root.is_empty(),
-                    egui::Button::new("Reload"),
-                )
-                .clicked()
-            {
-                if self.dataset.statuses.values().any(|s| s.dirty) {
-                    self.reload_prompt = true;
-                } else {
-                    self.start(Action::Reload, ctx);
-                }
             }
             ui.separator();
             if ui
@@ -2615,12 +2612,20 @@ impl App {
             });
             return;
         };
+        // While C is held, the comparison frame is shown instead (if it is
+        // decoded; until then the selected frame stays).
+        let comparison = comparison_frame(&self.dataset.frames, &path);
+        let wanted = comparison
+            .clone()
+            .filter(|_| self.comparing)
+            .unwrap_or_else(|| path.clone());
         // While the selected image decodes, keep showing the previous one to avoid flicker.
         let failed = self.failed_image.as_ref() == Some(&path);
         let found = self
             .textures
             .iter()
-            .position(|t| t.path == path)
+            .position(|t| t.path == wanted)
+            .or_else(|| self.textures.iter().position(|t| t.path == path))
             .or_else(|| {
                 if failed {
                     return None;
@@ -2664,10 +2669,33 @@ impl App {
                     });
                 }
             }
-            let current = texture.path == path;
+            let current = texture.path == path || texture.path == wanted;
+            let shown_comparison = texture.path != path;
+            // Keep the comparison frame's texture away from the eviction end,
+            // so the frame being reviewed and its comparison stay cached.
+            if let Some(index) = comparison
+                .as_ref()
+                .and_then(|c| self.textures.iter().position(|t| &t.path == c))
+            {
+                if let Some(cached) = self.textures.remove(index) {
+                    self.textures.push_back(cached);
+                }
+            }
             self.textures.push_back(texture);
             if !current {
                 self.request_decode(&path);
+            } else if wanted != path && shown_comparison {
+                // The comparison frame is shown; nothing else to load.
+            } else if wanted != path {
+                self.request_decode(&wanted);
+            } else if let Some(comparison) = comparison.filter(|c| {
+                c != &path
+                    && !self.textures.iter().any(|t| &t.path == c)
+                    && self.failed_image.as_ref() != Some(c)
+            }) {
+                // Load (and align) the comparison frame in the background, so it
+                // is ready when C is pressed.
+                self.request_decode(&comparison);
             }
         } else {
             ui.centered_and_justified(|ui| {
@@ -2759,24 +2787,6 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        if self.reload_prompt {
-            egui::Window::new(dialog_title("Discard unsaved decisions?"))
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    theme::dialog_widgets(ui);
-                    ui.label(
-                        "Reloading replaces unsaved decisions with the current files on disk.",
-                    );
-                    if ui.button("Discard unsaved decisions and reload").clicked() {
-                        self.reload_prompt = false;
-                        self.start(Action::Reload, ctx);
-                    }
-                    if ui.button("Keep working").clicked() {
-                        self.reload_prompt = false;
-                    }
-                });
-        }
         if self.show_diagnostics {
             self.unseen_diagnostics = 0;
             egui::Window::new(dialog_title("Diagnostics"))
@@ -2947,7 +2957,11 @@ impl App {
                                 ));
                             });
                             ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
-                                for hint in ["Up / Down  Review", "X  Keep / discard"] {
+                                for hint in [
+                                    "Up / Down  Review",
+                                    "X  Keep / discard",
+                                    "Hold C  Compare with best",
+                                ] {
                                     ui.label(egui::RichText::new(hint).small().color(theme::MUTED));
                                 }
                             });
@@ -3277,6 +3291,27 @@ fn statistics_grid(ui: &mut egui::Ui, id: &str, rows: &[model::OverviewRow]) {
 /// current user, the one with the most `DetectedStars`, then the lowest `HFR`;
 /// frames without these values come last, ties keep the grid order.
 fn default_reference(frames: &[model::Frame]) -> Option<PathBuf> {
+    best_frame(frames)
+}
+
+/// The frame C compares with: the best not-discarded frame (as for
+/// [`default_reference`]) among those with the selected frame's FilterName and
+/// numeric Duration. `None` when the selected frame is not loaded or no frame
+/// of its group is left.
+fn comparison_frame(frames: &[model::Frame], selected: &Path) -> Option<PathBuf> {
+    let current = frames.iter().find(|frame| frame.path == selected)?;
+    let (filter, duration) = (current.text("FilterName"), current.number("Duration"));
+    best_frame(
+        frames.iter().filter(|frame| {
+            frame.text("FilterName") == filter && frame.number("Duration") == duration
+        }),
+    )
+}
+
+/// Among the frames not discarded by the current user, the one with the most
+/// `DetectedStars`, then the lowest `HFR`; frames without these values come
+/// last, ties keep the order of `frames`.
+fn best_frame<'a>(frames: impl IntoIterator<Item = &'a model::Frame>) -> Option<PathBuf> {
     let rank = |frame: &model::Frame| {
         (
             frame.number("DetectedStars").unwrap_or(f64::NEG_INFINITY),
@@ -3284,7 +3319,7 @@ fn default_reference(frames: &[model::Frame]) -> Option<PathBuf> {
         )
     };
     frames
-        .iter()
+        .into_iter()
         .filter(|frame| frame.own != Decision::Discarded)
         .reduce(|best, frame| {
             let (a, b) = (rank(frame), rank(best));
@@ -3569,8 +3604,6 @@ mod tests {
             for label in [
                 "Open...",
                 "Remote Open...",
-                "Save decisions",
-                "Reload",
                 "Sync all",
                 "Sync project",
                 "Delete",
@@ -4429,7 +4462,7 @@ mod tests {
         }
         // Nothing discarded yet: nothing to delete.
         assert!(app.delete_candidates().is_empty());
-        // Discard "one" and "two"; Reload keeps the links.
+        // Discard "one" and "two" and save them.
         let index = |app: &App, name: &str| {
             app.dataset
                 .frames
@@ -4443,8 +4476,6 @@ mod tests {
             app.decide(true, 0);
         }
         app.start(Action::Save, &ctx);
-        wait(&mut app);
-        app.start(Action::Reload, &ctx);
         wait(&mut app);
         assert_eq!(app.delete_candidates().len(), 2);
         // "two" turned into a symbolic link: it is never deleted.
@@ -4870,7 +4901,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_target_selects_new_or_not_discarded_and_reload_keeps_the_filter() {
+    fn a_new_target_selects_new_or_not_discarded_and_reopening_keeps_the_filter() {
         let temp = tempfile::tempdir().unwrap();
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("test");
         for project in ["speedy/Abell 85", "vst/Collinder 69"] {
@@ -4915,15 +4946,9 @@ mod tests {
         // All discarded: the list is empty and nothing is selected.
         assert!(app.visible().is_empty());
         assert_eq!(app.selected, None);
-        // Reloading the same target keeps the user's filter.
+        // Loading the same target again keeps the user's filter.
         app.set_filter(Filter::All);
-        app.start(Action::Reload, &ctx);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while app.busy {
-            assert!(std::time::Instant::now() < deadline);
-            let _ = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+        open_and_wait(&mut app, &ctx, &abell);
         assert!(app.filter == Filter::All);
         assert_eq!(preset_filter(&[]), Filter::NotDiscarded);
     }
@@ -5041,11 +5066,27 @@ mod tests {
         assert_eq!(app.activity, "Decisions saved automatically.");
         assert!(app.dataset.statuses.values().all(|s| !s.dirty));
         assert_eq!(app.dirty_since, None);
-        // A failing autosave (file changed on disk) is reported once and then
-        // paused until the next decision.
+        // Another program changes the file: the autosave merges into it and
+        // reports that once.
         app.selected = Some(app.dataset.frames[1].path.clone());
         app.decide(true, 0);
-        std::fs::write(&file, b"{}").unwrap();
+        std::fs::write(&file, br#"{"external":{"status":"\u2714"}}"#).unwrap();
+        frame(&mut app);
+        app.dirty_since = Some(ago(61));
+        app.last_input = ago(5);
+        let diagnostics = app.diagnostics.len();
+        frame(&mut app);
+        wait(&mut app);
+        assert!(!app.autosave_paused);
+        assert_eq!(app.diagnostics.len(), diagnostics + 1);
+        assert!(app.diagnostics.last().unwrap().contains("merged"));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved.as_object().unwrap().len(), 2, "{saved}");
+        // A failing autosave (the changed file is not valid JSON) is reported
+        // once and then paused until the next decision.
+        app.decide(true, 0);
+        std::fs::write(&file, b"broken").unwrap();
         frame(&mut app);
         app.dirty_since = Some(ago(61));
         app.last_input = ago(5);
@@ -5577,6 +5618,111 @@ mod tests {
             .iter()
             .any(|d| d.contains("no telescope alias and object detected")));
         assert_eq!(app.dataset.frames.len(), frames);
+    }
+
+    #[test]
+    fn holding_c_shows_the_best_frame_of_the_group_aligned() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/cdk14/NGC 2467");
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "jpg") {
+                std::fs::copy(&path, temp.path().join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        app.user = Some("review-test".into());
+        app.config = None;
+        open_and_wait(&mut app, &ctx, temp.path());
+        app.set_filter(Filter::All);
+        let named = |app: &App, stamp: &str| {
+            app.dataset
+                .frames
+                .iter()
+                .find(|f| f.path.to_string_lossy().contains(stamp))
+                .unwrap()
+                .path
+                .clone()
+        };
+        // OIII 1200 s: 02-09-11 has 3145 stars, 02-30-13 has 2319. The alignment
+        // reference is the SII frame with the most stars of all.
+        let (best, current) = (
+            named(&app, "OIII_2750_1200.00_2026-11-30_02-09-11"),
+            named(&app, "OIII_2750_1200.00_2026-11-30_02-30-13"),
+        );
+        assert_eq!(
+            comparison_frame(&app.dataset.frames, &current),
+            Some(best.clone())
+        );
+        assert_eq!(
+            comparison_frame(&app.dataset.frames, &best),
+            Some(best.clone())
+        );
+        assert_ne!(app.reference, Some(best.clone()));
+        // A discarded best frame is not compared with: the other one is best.
+        let mut frames = app.dataset.frames.clone();
+        frames.iter_mut().find(|f| f.path == best).unwrap().own = Decision::Discarded;
+        assert_eq!(comparison_frame(&frames, &current), Some(current.clone()));
+        app.selected = Some(current.clone());
+        app.table_focused = true;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0));
+        let c = |pressed| egui::Event::Key {
+            key: Key::C,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        // The texture drawn on the canvas, as the preview path it belongs to.
+        let drawn = |app: &mut App, events: Vec<egui::Event>| -> Option<PathBuf> {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            );
+            let id = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Mesh(mesh)
+                    if mesh.texture_id != egui::TextureId::default() =>
+                {
+                    Some(mesh.texture_id)
+                }
+                _ => None,
+            })?;
+            app.textures
+                .iter()
+                .find(|t| t.tiles.iter().any(|(_, tile)| tile.id() == id))
+                .map(|t| t.path.clone())
+        };
+        // The comparison frame is decoded and aligned in the background.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !(app.textures.iter().any(|t| t.path == best)
+            && app.alignments.contains_key(&best)
+            && app.alignments.contains_key(&current))
+        {
+            assert!(std::time::Instant::now() < deadline);
+            assert_eq!(drawn(&mut app, vec![]).filter(|p| p != &current), None);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            app.alignments[&best].is_some(),
+            "the comparison frame aligns"
+        );
+        let fill = app.canvas_fill();
+        // Held: the best frame; released: the selected one again. Nothing else changes.
+        assert_eq!(drawn(&mut app, vec![c(true)]), Some(best.clone()));
+        assert_eq!(drawn(&mut app, vec![]), Some(best.clone()), "still held");
+        assert_eq!(app.selected, Some(current.clone()));
+        assert_eq!(app.canvas_fill(), fill);
+        assert_eq!(drawn(&mut app, vec![c(false)]), Some(current.clone()));
+        // Only while the table owns the review keys.
+        app.close_prompt = true;
+        assert_eq!(drawn(&mut app, vec![c(true)]), Some(current.clone()));
+        app.close_prompt = false;
+        let _ = drawn(&mut app, vec![c(false)]);
     }
 
     #[test]

@@ -89,7 +89,7 @@ add the bundled createImageCache and rclone.
     take keyboard focus away from the table's focus widget.
   - Any mouse click returns focus to the table, as does finishing a background
     operation. Tab leaves the table until the next click. Review shortcuts are
-    paused while a modal dialog (reload/close prompt, folder dialog, Remote
+    paused while a modal dialog (close prompt, folder dialog, Remote
     Open's clone dialog and project tree, delete confirmation, open/sync
     progress) or a running
     operation owns input.
@@ -149,17 +149,21 @@ add the bundled createImageCache and rclone.
   and in `lastUsedLocalDir` of `rBlink.json` is expanded to the user's home
   directory (`config::expand_home`), because no shell expands it after `=`,
   in quotes or in the configuration; `~user` is not expanded.
-- Toolbar actions: **Open...** (folder dialog starting at `lastUsedLocalDir`),
-  **Remote Open...**, **Save decisions**, **Reload**, **Sync all**,
+- Toolbar actions: **Open...** (folder dialog starting at `lastUsedLocalDir`;
+  when that is not an existing directory, for example the sample's
+  placeholder, silently at the home directory, `config::dialog_start_directory`,
+  checked on the dialog's thread; without a configuration at the open
+  target's directory, else home),
+  **Remote Open...**, **Sync all**,
   **Sync project**, the **Align stars** checkbox and **Set as reference**
   (see Star alignment), **Delete** (see Confirmed deletion), **Cancel**
-  (shown while an operation runs), and **Diagnostics (n)**.
-- Every background operation (open, reload, save, remote open, sync, delete
-  check and delete, close) runs on
-  a single worker thread; only one runs at a time and the toolbar actions are
-  disabled while it runs. Except for Reload, each operation saves dirty
-  decisions first. Reload asks for confirmation when decisions are unsaved and
-  then replaces them with the files on disk.
+  (shown while an operation runs), and **Diagnostics (n)**. There are no
+  Save or Reload buttons: decisions are saved automatically (see Autosave),
+  before every operation and on close.
+- Every background operation (open, save, remote open, sync, delete check
+  and delete, close) runs on a single worker thread; only one runs at a time
+  and the toolbar actions are disabled while it runs. Each operation saves
+  dirty decisions first.
 - Closing the window saves dirty decisions on the worker, then closes. A save
   failure keeps the window open and reports the error. If an operation is
   running, closing shows an "Operation in progress" prompt (Cancel operation /
@@ -219,7 +223,7 @@ add the bundled createImageCache and rclone.
      `model::last_exposure_date`; omitted when no frame has a date) and an
      "Unsaved decisions" note (always laid out, invisible when everything
      is saved, so the area keeps its height)
-     when decisions are dirty on the left, with the Up/Down and X key hints
+     when decisions are dirty on the left, with the Up/Down, X and "Hold C" key hints
      on the right; then the frame statistics (see the overview rule below)
      on the left beside the "Target availability" graph on the right (two
      equal columns); then the frame-quality graphs (see below). The whole
@@ -253,13 +257,13 @@ add the bundled createImageCache and rclone.
 - Filter preset: whenever a different target is loaded (Open, a FITS open,
   Remote Open's pick, or a sync that loads another target), the filter is set
   to New if any loaded frame has no own decision, otherwise to Not discarded
-  (`preset_filter`). Reloading or syncing the target that is already open
+  (`preset_filter`). Opening or syncing the target that is already open
   keeps the current filter. All remains the filter before anything is loaded.
 - A decision never changes the visible list. Frames decided since the last
   filter change stay in the list (`pinned`) even when they no longer match
   the filter (for example a frame kept under New), so the complete filtered
   list stays visible while reviewing. Only selecting a filter (also clicking
-  the active one again) or a new load (open, reload, sync) recalculates the
+  the active one again) or a new load (open, sync) recalculates the
   list from the current decisions; `App::set_filter` is the only place that
   changes the filter.
 - Up/Down act on the current image before moving to the previous/next visible
@@ -344,7 +348,7 @@ add the bundled createImageCache and rclone.
     not re-picked when that frame is discarded later. **Set as reference**
     (enabled while aligning, with a selected frame that is not the reference;
     hover text names the reference) makes the selected frame the reference,
-    discarded or not. Reload and syncs of the same target keep the reference
+    discarded or not. Opening or syncing the same target again keeps the reference
     while it exists. The reference lives in memory only.
   - Algorithm (`align.rs`): grey half-size image, background and MAD noise
     per 32-pixel tile, local maxima 5σ above the background with at least 3
@@ -369,6 +373,24 @@ add the bundled createImageCache and rclone.
     is unchanged. Fit and 1:1 work as before. A frame that cannot be aligned,
     or whose transform is not known yet, is shown unaligned without any
     indication. Decisions, statistics and files are never affected.
+- Comparison (hold C): while C is held (review-key rules: table focus, no
+  dialog or running operation; Shift ignored, Ctrl/Alt/Cmd+C is not C) the
+  canvas shows the comparison frame instead of the selected one; releasing
+  C shows the selected frame again. The comparison frame
+  (`comparison_frame`) is the best frame of the selected frame's
+  `FilterName` and numeric `Duration` group by the default-reference rule
+  (`best_frame`: not discarded by the current user, most `DetectedStars`,
+  then lowest `HFR`); it can be the selected frame itself.
+  - It is drawn like any frame: aligned onto the current alignment reference
+    while Align stars is on (identity when it is the reference), unaligned
+    otherwise, with the same zoom mode and 1:1 focus. The canvas keeps the
+    selected frame's color; there is no label.
+  - After the selected frame is shown, the decode worker loads and aligns
+    the comparison frame in the background (`ImageRequest::Decode`), so it
+    is ready when C is pressed; its texture is kept at the recent end of the
+    texture cache. Until it is decoded, the selected frame stays visible.
+  - C changes no decision, selection, filter, statistics or file; Up/Down/X
+    keep acting on the selected frame while C is held.
 - Previews whose `PierSide` is `East` (case-insensitive) are displayed
   rotated by 180°; all others are shown as stored. The rotation is applied on
   the image-decode worker, never in the UI update, and the JPEG files are not
@@ -390,6 +412,7 @@ These controls require focus on the image table:
 |---|---|
 | Up / Down | Mark the current row kept unless it is already discarded, then move to the previous/next visible row. On a read-only frame, only move. |
 | X | Toggle the current row between discarded and kept, without moving. Discarded rows are highlighted red and the preview canvas turns red. |
+| C (hold) | Show the best frame of the current row's filter and exposure time (see Comparison) while held; release to show the current row again. |
 
 Keep each key handler at the same level as its
 siblings so an early return cannot make another shortcut unreachable. Do not
@@ -424,7 +447,7 @@ request.
   rule); if every preview is complete, no generation runs. After the check
   (and any generation), load that project directory, not the selected
   directory. Report when it does not exist.
-- Every load (open, reload, sync) is limited to one target: the first preview
+- Every load (open, sync) is limited to one target: the first preview
   with readable metadata, in path order, fixes its `Alias` and `Object`, and
   only previews with the same `Alias` and `Object` (compared as stored, so a
   missing `Alias` only matches a missing one) enter the grid. This keeps
@@ -435,7 +458,7 @@ request.
   usual and never choose the target.
 - Opening a target replaces the dataset completely: grid rows, statuses,
   selection, zoom focus and textures come only from the new target's
-  directories. Reload and **Sync all** reload the same set of directories.
+  directories. **Sync all** reloads the same set of directories.
 - A preview is supported only if its COM JSON object contains `Object`,
   `FilterName`, and `ExposureStart`. Missing fields among the 35 known ones
   are filled with `null`; unknown extra fields are kept.
@@ -492,7 +515,7 @@ request.
   opened folder (createImageCache keeps the FITS stem unchanged in the
   preview name, and the file was found on disk, so the link is verified). A
   stem shared by several FITS files leaves those previews unlinked and is
-  reported. Reload and syncs of the same target keep the links; any other
+  reported. Syncs of the same target keep the links; any other
   open (cache, datasource or project directory, Remote Open, `test/`) has
   none. Cached or remote-only previews do not prove an original exists.
 
@@ -575,15 +598,23 @@ request.
   older versions (`status::OBSOLETE_FIELDS`) are removed from inside every
   record, also from records of images that are not loaded. Only these
   fields are removed: every record (entry) stays in the file, with its
-  `status` and any other fields. Every save (Save decisions and the save
-  before every other operation except Reload) rewrites an own file
+  `status` and any other fields. Every save (autosave and the save before
+  every operation) rewrites an own file
   that has unsaved decisions or still contains these fields, even without
   unsaved decisions; files that are already clean and unchanged are not
   rewritten. Unreadable or invalid own files are never rewritten, and other
   reviewers' files are never touched.
-- Before saving, compare the file on disk with the bytes read at load time. If
-  it changed (or appeared) externally, refuse to save and ask the user to
-  reload. An unreadable or invalid own status file, a missing identity, or a
+- Before saving, compare the file on disk with the bytes read at load time
+  (or last saved). If another program changed it (or created or removed it),
+  merge (`status::save`): read it again and write the decisions changed since
+  the last load or save (`ProjectStatus::changed`) on top of its current
+  records, setting only their `status` and keeping every other record and
+  field the file now has; a removed file is recreated with these decisions.
+  Report each merged file once in Diagnostics ("… was changed by another
+  program; your unsaved decisions were merged into it.") and show the merged
+  decisions in the grid (`status::refresh`). A changed file that is not a
+  valid status file is never overwritten: the save fails, the error is
+  reported and the decisions stay unsaved. An unreadable or invalid own status file, a missing identity, or a
   duplicate legacy key marks the affected frames read-only: X/Up/Down report
   that decisions cannot be saved instead of changing them. Up/Down still move
   the selection over read-only frames. The refusal goes to the status line
@@ -601,7 +632,7 @@ request.
   Save operation once they have been unsaved for 60 s (`AUTOSAVE_AFTER`)
   and the user has not pressed a key or clicked for 2 s (`AUTOSAVE_IDLE`),
   so a crash or a killed process loses at most about a minute of work. It
-  waits while an operation runs or a dialog is open (reload/close prompt,
+  waits while an operation runs or a dialog is open (close prompt,
   folder dialog, Remote Open tree, delete confirmation). The status line says
   "Decisions saved automatically.". A failed autosave is reported once in
   Diagnostics ("Automatic save failed; decisions are still unsaved: …") and
@@ -1046,8 +1077,8 @@ the new build after it has exited, with the same arguments as before.
 ### Releases
 
 The repository is `git@github.com:michael-ring/rBlink.git` (public); releases
-are published with the GitHub CLI (`gh`). The current version is 1.3.0
-(`Cargo.toml`, tag `v1.3.0`). A release is made like this:
+are published with the GitHub CLI (`gh`). The current version is 1.4.0
+(`Cargo.toml`, tag `v1.4.0`). A release is made like this:
 
 1. Set `version` in `Cargo.toml` and let a build update `Cargo.lock`
    (`build-all.sh` builds with `--locked`).

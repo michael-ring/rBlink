@@ -239,6 +239,19 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The folder the Open... dialog starts in: `preferred` (normally
+/// `lastUsedLocalDir`) when it is an existing directory, else `home` when that
+/// is one, else none (the dialog's own default). The path is rebuilt from its
+/// components, so on Windows forward slashes become backslashes, which the
+/// system dialog needs.
+pub fn dialog_start_directory(preferred: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    [preferred, home]
+        .into_iter()
+        .flatten()
+        .find(|path| !path.as_os_str().is_empty() && path.is_dir())
+        .map(|path| path.components().collect())
+}
+
 pub fn save_last_dir(path: &Path, directory: &Path) -> Result<()> {
     let mut value: Value = serde_json::from_slice(
         &std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
@@ -348,6 +361,36 @@ mod tests {
             None
         );
         assert!(!target.join(IMAGE_CACHE_FILE).exists());
+    }
+
+    #[test]
+    fn dialog_starts_in_the_last_directory_or_else_home() {
+        let root = tempfile::tempdir().unwrap();
+        let last = root.path().join("last");
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&last).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let file = root.path().join("file.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let start = |preferred: &Path| dialog_start_directory(Some(preferred), Some(&home));
+        assert_eq!(start(&last), Some(last.clone()));
+        // Missing, empty, a file, the shipped placeholder: the home directory.
+        for invalid in [
+            root.path().join("missing"),
+            PathBuf::new(),
+            file,
+            PathBuf::from("/path/to/fits"),
+        ] {
+            assert_eq!(start(&invalid), Some(home.clone()), "{invalid:?}");
+        }
+        assert_eq!(
+            dialog_start_directory(None, Some(&home)),
+            Some(home.clone())
+        );
+        assert_eq!(
+            dialog_start_directory(Some(Path::new("missing")), Some(&root.path().join("gone"))),
+            None
+        );
     }
 
     #[test]
