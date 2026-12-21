@@ -109,6 +109,7 @@ Keys (when the table has focus; any click returns focus to it):
 | Up / Down | Keep the current frame (unless it is discarded), then move to the previous/next row |
 | X | Toggle the current frame between kept and discarded |
 | C (hold) | Show the best frame of the same filter and exposure time (most detected stars, then lowest HFR, not discarded), star-aligned; release to return |
+| A (hold) | Aberration inspector: a 3x3 mosaic of the four corners, four edge middles and the center of the frame at 1:1 pixels, unaligned; release to return. Wins over C |
 
 A newly loaded target starts with the **New** filter while some frames have
 no decision of yours, otherwise with **Not discarded**. Deciding never removes

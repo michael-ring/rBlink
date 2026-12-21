@@ -416,6 +416,8 @@ pub struct App {
     aligning: Option<PathBuf>,
     /// C is held: the canvas shows the comparison frame (`comparison_frame`).
     comparing: bool,
+    /// A is held: the canvas shows the aberration inspector (`inspector_panels`).
+    inspecting: bool,
     image_worker: Option<JoinHandle<()>>,
     /// Single-slot requests to the statistics thread: project directory and user.
     stats_requests: Option<mpsc::SyncSender<(PathBuf, Option<String>)>>,
@@ -634,6 +636,7 @@ impl App {
             reference: None,
             alignments: Default::default(),
             comparing: false,
+            inspecting: false,
             aligning: None,
             image_worker: Some(image_worker),
             stats_requests: Some(stats_requests),
@@ -2108,6 +2111,7 @@ impl App {
         }
         // Comparison applies only while review keys do; set again below.
         self.comparing = false;
+        self.inspecting = false;
         if self.busy
             || self.remote_tree.is_some()
             || self.delete_plan.is_some()
@@ -2130,11 +2134,19 @@ impl App {
         }
         // Holding C shows the comparison frame; releasing it shows the
         // selected frame again. Shift is ignored, other modifiers are not C.
-        self.comparing = ctx.input(|input| {
+        let (comparing, inspecting) = ctx.input(|input| {
             let modifiers = input.modifiers;
-            input.key_down(Key::C)
-                && !(modifiers.ctrl || modifiers.alt || modifiers.command || modifiers.mac_cmd)
+            let plain =
+                !(modifiers.ctrl || modifiers.alt || modifiers.command || modifiers.mac_cmd);
+            (
+                plain && input.key_down(Key::C),
+                plain && input.key_down(Key::A),
+            )
         });
+        // Holding A shows the aberration inspector of the selected frame; it
+        // wins over C.
+        self.inspecting = inspecting;
+        self.comparing = comparing && !inspecting;
         // Handle every queued key press in order, so fast key repeats are not collapsed.
         let mut keys = vec![];
         ctx.input_mut(|input| {
@@ -2889,18 +2901,25 @@ impl App {
             let (rect, response) = ui.allocate_exact_size(available, Sense::click());
             let dimensions = texture.size;
             let view = preview_viewport(rect, self.one_to_one);
-            let (image_rect, focus) = image_rect(view, dimensions, self.one_to_one, self.focus);
-            self.focus = focus;
-            let transform = self.alignment_of(&texture.path);
-            draw_preview(
-                ui.painter(),
-                view,
-                image_rect,
-                dimensions,
-                &texture.tiles,
-                transform,
-            );
-            if response.clicked() {
+            let image_rect = if self.inspecting {
+                // The nine panels, unaligned; zoom mode and 1:1 focus stay as they were.
+                draw_inspector(ui.painter(), rect, dimensions, &texture.tiles);
+                Rect::NOTHING
+            } else {
+                let (image_rect, focus) = image_rect(view, dimensions, self.one_to_one, self.focus);
+                self.focus = focus;
+                let transform = self.alignment_of(&texture.path);
+                draw_preview(
+                    ui.painter(),
+                    view,
+                    image_rect,
+                    dimensions,
+                    &texture.tiles,
+                    transform,
+                );
+                image_rect
+            };
+            if response.clicked() && !self.inspecting {
                 if let Some(position) = response
                     .interact_pointer_pos()
                     .filter(|p| view.contains(*p) && image_rect.contains(*p))
@@ -3222,6 +3241,7 @@ impl App {
                                     "Up / Down  Review",
                                     "X  Keep / discard",
                                     "Hold C  Compare with best",
+                                    "Hold A  Aberration inspector",
                                 ] {
                                     ui.label(egui::RichText::new(hint).small().color(theme::MUTED));
                                 }
@@ -3836,6 +3856,87 @@ fn draw_preview(
         }
         mesh.indices.extend([0, 1, 2, 0, 2, 3]);
         painter.add(egui::Shape::mesh(mesh));
+    }
+}
+
+/// Gap between the inspector's panels and its margin to the canvas edge, in points.
+const INSPECTOR_GAP: f32 = 4.0;
+const INSPECTOR_MARGIN: f32 = 8.0;
+
+/// The nine panels of the aberration inspector for a canvas and a preview of
+/// `pixels` size, in reading order (top-left, top-middle, ... bottom-right):
+/// the part of the preview (image pixels) and where it is drawn (points).
+/// Each panel is about a third of the canvas; its part of the preview is cut at
+/// one preview pixel per point, at the corner, edge middle or center it is
+/// named after, and snapped to whole pixels so the mapping is exactly 1:1.
+fn inspector_panels(canvas: Rect, pixels: Vec2) -> [(Rect, Rect); 9] {
+    let area = canvas.shrink(INSPECTOR_MARGIN);
+    let cell = Vec2::new(
+        ((area.width() - 2.0 * INSPECTOR_GAP) / 3.0)
+            .floor()
+            .max(1.0),
+        ((area.height() - 2.0 * INSPECTOR_GAP) / 3.0)
+            .floor()
+            .max(1.0),
+    );
+    // A preview smaller than a panel is shown whole in a smaller panel.
+    let size = Vec2::new(cell.x.min(pixels.x.floor()), cell.y.min(pixels.y.floor()));
+    let total = cell * 3.0 + Vec2::splat(2.0 * INSPECTOR_GAP);
+    let origin = (canvas.center() - total / 2.0).round();
+    std::array::from_fn(|index| {
+        let (column, row) = ((index % 3) as f32, (index / 3) as f32);
+        let anchor = |position: f32, extent: f32, source: f32| match position as u8 {
+            0 => 0.0,
+            1 => ((extent - source) / 2.0).floor(),
+            _ => extent - source,
+        };
+        let from = Pos2::new(
+            anchor(column, pixels.x.floor(), size.x),
+            anchor(row, pixels.y.floor(), size.y),
+        );
+        let cell_min = origin
+            + Vec2::new(
+                column * (cell.x + INSPECTOR_GAP),
+                row * (cell.y + INSPECTOR_GAP),
+            );
+        let to = cell_min + ((cell - size) / 2.0).floor();
+        (
+            Rect::from_min_size(from, size),
+            Rect::from_min_size(to, size),
+        )
+    })
+}
+
+/// Draws the aberration inspector: the nine panels of [`inspector_panels`],
+/// each cut out of the preview tiles without scaling.
+fn draw_inspector(
+    painter: &egui::Painter,
+    canvas: Rect,
+    pixels: Vec2,
+    tiles: &[(Rect, TextureHandle)],
+) {
+    let painter = painter.with_clip_rect(canvas);
+    for (source, target) in inspector_panels(canvas, pixels) {
+        for (bounds, handle) in tiles {
+            // The tile in image pixels, and the part of the panel it covers.
+            let tile = Rect::from_min_max(
+                (bounds.min.to_vec2() * pixels).to_pos2(),
+                (bounds.max.to_vec2() * pixels).to_pos2(),
+            );
+            let part = tile.intersect(source);
+            if part.width() <= 0.0 || part.height() <= 0.0 {
+                continue;
+            }
+            let uv = Rect::from_min_max(
+                ((part.min - tile.min) / tile.size()).to_pos2(),
+                ((part.max - tile.min) / tile.size()).to_pos2(),
+            );
+            let at = Rect::from_min_max(
+                target.min + (part.min - source.min),
+                target.min + (part.max - source.min),
+            );
+            painter.image(handle.id(), at, uv, Color32::WHITE);
+        }
     }
 }
 
@@ -6159,6 +6260,139 @@ mod tests {
         render(&mut app, vec![]);
         assert!(app.diagnostics.iter().any(|d| d.contains("is damaged")));
         assert!(app.update_progress.is_none());
+    }
+
+    #[test]
+    fn inspector_panels_cover_corners_edges_and_center_at_one_to_one() {
+        let canvas = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(700.0, 600.0));
+        let pixels = Vec2::new(4000.0, 3000.0);
+        let panels = inspector_panels(canvas, pixels);
+        let (source, target) = (panels[0].0, panels[0].1);
+        // One preview pixel per point, the same size everywhere.
+        for (from, to) in panels {
+            assert_eq!(from.size(), to.size());
+            assert_eq!(from.size(), source.size());
+            assert!(canvas.contains_rect(to), "{to:?}");
+            assert_eq!(from.min, from.min.round(), "whole preview pixels");
+        }
+        assert_eq!(target.size(), Vec2::new(225.0, 192.0));
+        // Corners touch the corners of the preview, the middle ones its edge
+        // middles, the center the center.
+        let (w, h) = (pixels.x, pixels.y);
+        let min = |i: usize| panels[i].0.min;
+        let max = |i: usize| panels[i].0.max;
+        assert_eq!(min(0), Pos2::ZERO);
+        assert_eq!(max(2), Pos2::new(w, 0.0 + source.height()));
+        assert_eq!(max(8), Pos2::new(w, h));
+        assert_eq!(min(6), Pos2::new(0.0, h - source.height()));
+        // (Snapping to whole pixels may move a center by half a pixel.)
+        let near = |a: f32, b: f32| (a - b).abs() <= 0.5;
+        assert!(near(panels[4].0.center().x, w / 2.0) && near(panels[4].0.center().y, h / 2.0));
+        assert!(near(panels[1].0.center().x, w / 2.0));
+        assert!(near(panels[3].0.center().y, h / 2.0));
+        // Laid out like the image, without overlaps.
+        for index in 0..9 {
+            for other in index + 1..9 {
+                assert!(
+                    !panels[index].1.intersects(panels[other].1),
+                    "{index} {other}"
+                );
+            }
+        }
+        assert!(panels[0].1.max.x < panels[1].1.min.x && panels[1].1.max.x < panels[2].1.min.x);
+        assert!(panels[0].1.max.y < panels[3].1.min.y && panels[3].1.max.y < panels[6].1.min.y);
+        // A preview smaller than a panel is shown whole in each panel.
+        let small = inspector_panels(canvas, Vec2::new(100.0, 80.0));
+        assert!(small
+            .iter()
+            .all(|(from, _)| from.size() == Vec2::new(100.0, 80.0)));
+        assert!(small.iter().all(|(from, _)| from.min == Pos2::ZERO));
+    }
+
+    #[test]
+    fn holding_a_shows_the_inspector_and_wins_over_c() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/cdk14/NGC 2467");
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "jpg") {
+                std::fs::copy(&path, temp.path().join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        app.user = Some("review-test".into());
+        app.config = None;
+        open_and_wait(&mut app, &ctx, temp.path());
+        app.set_filter(Filter::All);
+        let current = app.dataset.frames[1].path.clone();
+        app.selected = Some(current.clone());
+        app.table_focused = true;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0));
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        // The preview textures drawn on the canvas: the paths they belong to.
+        let drawn = |app: &mut App, events: Vec<egui::Event>| -> Vec<PathBuf> {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            );
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Mesh(mesh)
+                        if mesh.texture_id != egui::TextureId::default() =>
+                    {
+                        app.textures
+                            .iter()
+                            .find(|t| t.tiles.iter().any(|(_, tile)| tile.id() == mesh.texture_id))
+                            .map(|t| t.path.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        // A large preview is split into tiles: one image per tile.
+        let normal = loop {
+            let shown = drawn(&mut app, vec![]);
+            if !shown.is_empty() && shown.iter().all(|path| path == &current) {
+                break shown.len();
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let (zoom, focus) = (app.one_to_one, app.focus);
+        // Held: nine panels of the selected frame; C does not change that.
+        let panels = drawn(&mut app, vec![key(Key::A, true), key(Key::C, true)]);
+        assert!(app.inspecting && !app.comparing);
+        // At least one image per panel, all of the selected frame.
+        assert!(panels.len() >= 9 && panels.len() > normal, "{panels:?}");
+        assert!(panels.iter().all(|path| path == &current));
+        assert_eq!(drawn(&mut app, vec![]).len(), panels.len(), "still held");
+        // Released: the frame is shown as before (C is still held, but it
+        // shows the comparison frame only once decoded; either way one image).
+        let after = drawn(&mut app, vec![key(Key::A, false), key(Key::C, false)]);
+        assert_eq!(after.len(), normal);
+        assert!(after.iter().all(|path| path == &current));
+        assert!(!app.inspecting);
+        assert_eq!((app.one_to_one, app.focus), (zoom, focus));
+        assert_eq!(app.selected, Some(current.clone()));
+        // Only while the table owns the review keys.
+        app.close_prompt = true;
+        assert_eq!(drawn(&mut app, vec![key(Key::A, true)]).len(), normal);
+        app.close_prompt = false;
+        let _ = drawn(&mut app, vec![key(Key::A, false)]);
     }
 
     #[test]

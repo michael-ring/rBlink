@@ -224,7 +224,7 @@ add the bundled createImageCache and rclone.
      `model::last_exposure_date`; omitted when no frame has a date) and an
      "Unsaved decisions" note (always laid out, invisible when everything
      is saved, so the area keeps its height)
-     when decisions are dirty on the left, with the Up/Down, X and "Hold C" key hints
+     when decisions are dirty on the left, with the Up/Down, X, "Hold C" and "Hold A" key hints
      on the right; then the frame statistics (see the overview rule below)
      on the left beside the "Target availability" graph on the right (two
      equal columns); then the frame-quality graphs (see below). The whole
@@ -409,6 +409,22 @@ add the bundled createImageCache and rclone.
     texture cache. Until it is decoded, the selected frame stays visible.
   - C changes no decision, selection, filter, statistics or file; Up/Down/X
     keep acting on the selected frame while C is held.
+- Aberration inspector (hold A; same key rules as C): while A is held the
+  canvas shows a 3x3 mosaic of the selected frame instead of its normal
+  view; releasing A shows what was shown before (zoom mode and 1:1 focus are
+  untouched, and a click does not toggle the zoom meanwhile). A wins over C.
+  - The nine panels (`inspector_panels`, `draw_inspector`) are in reading
+    order: the four corners touch the corners of the preview, the four edge
+    panels are centered on the edge middles, the center panel on the
+    center. Each panel is about a third of the canvas (canvas minus
+    `INSPECTOR_MARGIN`, `INSPECTOR_GAP` between panels), so a bigger window
+    shows bigger crops, and shows one preview pixel per logical point (the
+    1:1 of this file), cut at whole preview pixels from the loaded preview
+    tiles. A preview smaller than a panel is shown whole in smaller panels.
+  - The frame is shown as it is, never star-aligned, rotated like its
+    normal view (East pier side). There are no labels or borders, only the
+    gaps on the canvas color (red for a discarded frame). Nothing is decoded
+    or computed; it only draws the existing textures.
 - Previews whose `PierSide` is `East` (case-insensitive) are displayed
   rotated by 180°; all others are shown as stored. The rotation is applied on
   the image-decode worker, never in the UI update, and the JPEG files are not
@@ -431,6 +447,7 @@ These controls require focus on the image table:
 | Up / Down | Mark the current row kept unless it is already discarded, then move to the previous/next visible row. On a read-only frame, only move. |
 | X | Toggle the current row between discarded and kept, without moving. Discarded rows are highlighted red and the preview canvas turns red. |
 | C (hold) | Show the best frame of the current row's filter and exposure time (see Comparison) while held; release to show the current row again. |
+| A (hold) | Show the aberration inspector (3x3 mosaic of the current frame, see above) while held; release to show what was shown before. Wins over C. |
 
 Keep each key handler at the same level as its
 siblings so an early return cannot make another shortcut unreachable. Do not
