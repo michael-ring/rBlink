@@ -31,6 +31,8 @@ pub const QUALITY_COLORS: [Color32; 5] = [
 /// shape, in Okabe-Ito vermillion.
 pub const DISCARDED_POINT: Color32 = Color32::from_rgb(213, 94, 0);
 
+/// Background of the statistics row that belongs to the selected frame.
+pub const ACTIVE_ROW: Color32 = Color32::from_rgb(33, 68, 100);
 /// Selected row of the image table: a dark neutral grey, so the green ✔ and
 /// red ✖ status symbols stay readable on it.
 pub const TABLE_SELECTION: Color32 = Color32::from_rgb(56, 60, 66);

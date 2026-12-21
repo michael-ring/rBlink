@@ -1572,7 +1572,7 @@ impl App {
                     .max_height(220.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        statistics_grid(ui, "delete-remaining-grid", &remaining);
+                        statistics_grid(ui, "delete-remaining-grid", &remaining, None);
                     });
                 ui.add_space(6.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2467,7 +2467,7 @@ impl App {
     /// Frames not discarded by the current user, per filter and exposure time.
     /// Computed from the current decisions on every repaint, so it follows each
     /// change immediately and is independent of the table filter.
-    fn statistics(&self, ui: &mut egui::Ui) {
+    fn statistics(&mut self, ui: &mut egui::Ui) {
         ui.label(
             egui::RichText::new("NOT DISCARDED")
                 .size(STATISTICS_FONT_SIZE)
@@ -2485,14 +2485,66 @@ impl App {
             );
             return;
         }
+        // The row of the selected frame's group is highlighted.
+        let selected = self
+            .selected
+            .as_ref()
+            .and_then(|path| self.dataset.frames.iter().find(|frame| &frame.path == path));
+        let active = selected.map(|frame| (frame.text("FilterName"), frame.number("Duration")));
+        let picking = RowPicking {
+            active: active
+                .as_ref()
+                .map(|(filter, duration)| (filter.as_str(), *duration)),
+        };
         // Header, INFO_STATISTICS_ROWS filter rows, Total and Integration; more
         // rows scroll. The area shrinks to fewer rows.
-        egui::ScrollArea::vertical()
+        let picked = egui::ScrollArea::vertical()
             .id_salt("frame-statistics")
             .max_height(statistics_line_height(ui) * (INFO_STATISTICS_ROWS + 3) as f32)
             .show(ui, |ui| {
-                statistics_grid(ui, "frame-statistics-grid", &rows);
-            });
+                statistics_grid(ui, "frame-statistics-grid", &rows, Some(picking))
+            })
+            .inner;
+        if let Some(row) = picked.and_then(|index| rows.get(index)) {
+            self.show_first_of_group(&row.filter.clone(), row.duration);
+        }
+    }
+
+    /// Click on a statistics row: selects the first frame of the group
+    /// in grid order among the frames the table shows, whether it was decided
+    /// or not, and scrolls the grid to it. If the current filter shows none
+    /// of the group, the filter that shows the group's first not-discarded
+    /// frame is applied first (`filter_showing`, as for a quality-graph click).
+    fn show_first_of_group(&mut self, filter: &str, duration: Option<f64>) {
+        let in_group = |frame: &model::Frame| {
+            frame.text("FilterName") == filter && frame.number("Duration") == duration
+        };
+        let first_shown = |app: &Self| {
+            app.visible()
+                .into_iter()
+                .map(|index| &app.dataset.frames[index])
+                .find(|frame| in_group(frame))
+                .map(|frame| frame.path.clone())
+        };
+        let mut target = first_shown(self);
+        if target.is_none() {
+            let Some(own) = self
+                .dataset
+                .frames
+                .iter()
+                .find(|frame| in_group(frame) && frame.own != Decision::Discarded)
+                .map(|frame| frame.own)
+            else {
+                return;
+            };
+            self.set_filter(filter_showing(own));
+            target = first_shown(self);
+        }
+        if let Some(path) = target {
+            self.selected = Some(path);
+            self.scroll_to_selected = true;
+            self.table_focused = true;
+        }
     }
 
     /// Frame-quality graphs: one per statistics row, with ADUMedian, HFR,
@@ -3301,7 +3353,7 @@ fn project_statistics(
                     if stats.rows.is_empty() {
                         ui.label(text("No frames", theme::MUTED));
                     } else {
-                        statistics_grid(ui, "project-statistics-grid", &stats.rows);
+                        statistics_grid(ui, "project-statistics-grid", &stats.rows, None);
                     }
                 });
             }
@@ -3427,8 +3479,6 @@ fn quality_graph(
     graph.points.get(index).map(|point| point.path.clone())
 }
 
-/// The Filter / Duration / Frames table with its Total and Integration rows,
-/// as shown in the info panel and in Remote Open's project tree.
 /// Height of one `statistics_grid` row, including the grid's row spacing.
 /// egui's grid makes every row at least `interact_size.y` high.
 fn statistics_line_height(ui: &mut egui::Ui) -> f32 {
@@ -3440,61 +3490,119 @@ fn statistics_line_height(ui: &mut egui::Ui) -> f32 {
 /// Vertical spacing between `statistics_grid` rows.
 const STATISTICS_ROW_SPACING: f32 = 2.0;
 
-fn statistics_grid(ui: &mut egui::Ui, id: &str, rows: &[model::OverviewRow]) {
-    egui::Grid::new(id)
+/// How the info panel's statistics table is interactive: the row of the
+/// selected frame is highlighted and a click picks a row.
+#[derive(Clone, Copy)]
+struct RowPicking<'a> {
+    /// FilterName and numeric Duration of the selected frame.
+    active: Option<(&'a str, Option<f64>)>,
+}
+
+/// The Filter / Duration / Frames table with its Total and Integration rows,
+/// as shown in the info panel, in Remote Open's project tree and in the delete
+/// dialog. With `picking`, the row of the
+/// selected frame's group is highlighted and the index in `rows` of a
+/// clicked row is returned.
+fn statistics_grid(
+    ui: &mut egui::Ui,
+    id: &str,
+    rows: &[model::OverviewRow],
+    picking: Option<RowPicking>,
+) -> Option<usize> {
+    let mut picked = None;
+    // Grid row 0 is the header.
+    let active = picking
+        .and_then(|picking| picking.active)
+        .and_then(|(filter, duration)| {
+            rows.iter()
+                .position(|row| row.filter == filter && row.duration == duration)
+        })
+        .map(|index| index + 1);
+    let grid = egui::Grid::new(id)
         .num_columns(3)
         .spacing([12.0, STATISTICS_ROW_SPACING])
-        .striped(true)
-        .show(ui, |ui| {
-            for header in ["Filter", "Duration", "Frames"] {
-                ui.label(
-                    egui::RichText::new(header)
-                        .size(STATISTICS_FONT_SIZE)
-                        .color(theme::MUTED),
-                );
+        .with_row_color(move |row, style| {
+            if Some(row) == active {
+                Some(theme::ACTIVE_ROW)
+            } else if row % 2 == 1 {
+                Some(style.visuals.faint_bg_color)
+            } else {
+                None
             }
-            ui.end_row();
-            for row in rows {
-                // Filter, duration and count share one style: white, strong.
-                let value = |text: String| {
-                    egui::RichText::new(text)
-                        .size(STATISTICS_FONT_SIZE)
-                        .strong()
-                        .color(Color32::WHITE)
-                };
-                ui.label(value(row.filter.clone()));
-                ui.label(value(row.duration_text()));
-                ui.label(value(row.count.to_string()));
-                ui.end_row();
-            }
-            ui.label(
-                egui::RichText::new("Total")
-                    .size(STATISTICS_FONT_SIZE)
-                    .color(theme::MUTED),
-            );
-            ui.label("");
-            ui.label(
-                egui::RichText::new(rows.iter().map(|row| row.count).sum::<usize>().to_string())
-                    .size(STATISTICS_FONT_SIZE)
-                    .strong()
-                    .color(Color32::WHITE),
-            );
-            ui.end_row();
-            // Exposure time of the not-discarded frames, all filters together.
-            ui.label(
-                egui::RichText::new("Integration")
-                    .size(STATISTICS_FONT_SIZE)
-                    .color(theme::MUTED),
-            );
-            ui.label("");
-            ui.label(
-                egui::RichText::new(model::hours_minutes(model::integration_seconds(rows)))
-                    .size(STATISTICS_FONT_SIZE)
-                    .strong()
-                    .color(Color32::WHITE),
-            );
-            ui.end_row();
         });
+    // Vertical center of each row's cells, for the row-wide click areas below.
+    let mut row_centers: Vec<f32> = vec![];
+    let line = statistics_line_height(ui);
+    let shown = grid.show(ui, |ui| {
+        for header in ["Filter", "Duration", "Frames"] {
+            ui.label(
+                egui::RichText::new(header)
+                    .size(STATISTICS_FONT_SIZE)
+                    .color(theme::MUTED),
+            );
+        }
+        ui.end_row();
+        for row in rows {
+            // Filter, duration and count share one style: white, strong.
+            let value = |text: String| {
+                egui::RichText::new(text)
+                    .size(STATISTICS_FONT_SIZE)
+                    .strong()
+                    .color(Color32::WHITE)
+            };
+            let mut center = 0.0;
+            for text in [
+                row.filter.clone(),
+                row.duration_text(),
+                row.count.to_string(),
+            ] {
+                // Not selectable when picking: a click must not select the text.
+                let cell = ui.add(egui::Label::new(value(text)).selectable(picking.is_none()));
+                center = cell.rect.center().y;
+            }
+            row_centers.push(center);
+            ui.end_row();
+        }
+        ui.label(
+            egui::RichText::new("Total")
+                .size(STATISTICS_FONT_SIZE)
+                .color(theme::MUTED),
+        );
+        ui.label("");
+        ui.label(
+            egui::RichText::new(rows.iter().map(|row| row.count).sum::<usize>().to_string())
+                .size(STATISTICS_FONT_SIZE)
+                .strong()
+                .color(Color32::WHITE),
+        );
+        ui.end_row();
+        // Exposure time of the not-discarded frames, all filters together.
+        ui.label(
+            egui::RichText::new("Integration")
+                .size(STATISTICS_FONT_SIZE)
+                .color(theme::MUTED),
+        );
+        ui.label("");
+        ui.label(
+            egui::RichText::new(model::hours_minutes(model::integration_seconds(rows)))
+                .size(STATISTICS_FONT_SIZE)
+                .strong()
+                .color(Color32::WHITE),
+        );
+        ui.end_row();
+    });
+    // A click anywhere on a row, also where there is no text.
+    if picking.is_some() {
+        let width = shown.response.rect.x_range();
+        for (index, center) in row_centers.into_iter().enumerate() {
+            let area = Rect::from_x_y_ranges(width, center - line / 2.0..=center + line / 2.0);
+            let response = ui.interact(area, ui.id().with((id, "pick-row", index)), Sense::click());
+            if response.clicked() {
+                picked = Some(index);
+            }
+        }
+    }
+    picked
 }
 
 /// The default alignment reference: among the frames not discarded by the
@@ -5360,6 +5468,139 @@ mod tests {
         assert_eq!(statistics_top(&mut app), clean);
         status::save(&mut app.dataset.statuses, Some("review-test")).unwrap();
         assert_eq!(statistics_top(&mut app), clean);
+    }
+
+    #[test]
+    fn statistics_highlight_the_selected_group_and_a_click_shows_its_first_frame() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/vst/Collinder 69");
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "jpg") {
+                std::fs::copy(&path, temp.path().join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        app.user = Some("review-test".into());
+        app.dataset =
+            cache::load(temp.path(), Some("review-test"), &AtomicBool::new(false)).unwrap();
+        app.set_filter(Filter::All);
+        let group = |app: &App, filter: &str| -> Vec<PathBuf> {
+            app.dataset
+                .frames
+                .iter()
+                .filter(|f| f.text("FilterName") == filter)
+                .map(|f| f.path.clone())
+                .collect()
+        };
+        let (oiii, red) = (group(&app, "Oiii"), group(&app, "R"));
+        assert_eq!((oiii.len(), red.len()), (2, 2));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 2000.0));
+        let clock = std::cell::Cell::new(0.0);
+        // (statistics row positions by filter name, y of the highlight, if any)
+        let render = |app: &mut App, events: Vec<egui::Event>, dt: f64| {
+            clock.set(clock.get() + dt);
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    time: Some(clock.get()),
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            );
+            let mut rows = std::collections::BTreeMap::new();
+            let mut highlight = None;
+            for shape in &output.shapes {
+                match &shape.shape {
+                    // The statistics table is in the info panel, right of x = 730.
+                    egui::epaint::Shape::Text(text)
+                        if text.pos.x > 730.0
+                            && ["HaOiii", "Oiii", "R", "Total"]
+                                .contains(&text.galley.job.text.as_str()) =>
+                    {
+                        rows.insert(
+                            text.galley.job.text.clone(),
+                            text.galley.rect.translate(text.pos.to_vec2()).center(),
+                        );
+                    }
+                    egui::epaint::Shape::Rect(rect) if rect.fill == theme::ACTIVE_ROW => {
+                        highlight = Some(rect.rect.center().y);
+                    }
+                    _ => {}
+                }
+            }
+            (rows, highlight)
+        };
+        let click = |pos: Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        };
+        // No selection: no highlight. Then the row of the selected frame is lit.
+        app.selected = None;
+        render(&mut app, vec![], 1.0);
+        assert_eq!(render(&mut app, vec![], 1.0).1, None);
+        app.selected = Some(red[1].clone());
+        render(&mut app, vec![], 1.0);
+        let (rows, highlight) = render(&mut app, vec![], 1.0);
+        assert!(
+            (highlight.unwrap() - rows["R"].y).abs() < 3.0,
+            "{highlight:?} {rows:?}"
+        );
+        app.selected = Some(oiii[1].clone());
+        let (rows, highlight) = render(&mut app, vec![], 1.0);
+        assert!(
+            (highlight.unwrap() - rows["Oiii"].y).abs() < 3.0,
+            "{highlight:?} {rows:?}"
+        );
+        // A click on a row: the first frame of its group in grid order, even if
+        // it was decided, and the grid scrolls to it.
+        app.selected = Some(oiii[1].clone());
+        app.decide(true, 0);
+        app.selected = Some(red[1].clone());
+        app.scroll_to_selected = false;
+        let (rows, _) = render(&mut app, vec![], 1.0);
+        let pos = rows["Oiii"];
+        render(&mut app, click(pos), 1.0);
+        assert_eq!(app.selected, Some(oiii[0].clone()));
+        assert!(app.scroll_to_selected);
+        assert!(app.filter == Filter::All);
+        // Also on the row that is already active: back to its first frame.
+        app.selected = Some(oiii[1].clone());
+        render(&mut app, vec![], 1.0);
+        render(&mut app, click(pos), 1.0);
+        assert_eq!(app.selected, Some(oiii[0].clone()));
+        // The Total row does nothing.
+        app.selected = Some(red[1].clone());
+        let (rows, _) = render(&mut app, vec![], 1.0);
+        render(&mut app, click(rows["Total"]), 1.0);
+        assert_eq!(app.selected, Some(red[1].clone()));
+        // Anywhere on the row counts, also where there is no text: right of the
+        // short filter name "R", inside its (wider) column.
+        app.selected = Some(oiii[1].clone());
+        let (rows, _) = render(&mut app, vec![], 1.0);
+        let empty = rows["R"] + Vec2::new(22.0, 0.0);
+        render(&mut app, click(empty), 1.0);
+        assert_eq!(app.selected, Some(red[0].clone()));
+        // Under New, a group without new frames switches to the filter that shows it.
+        for path in &oiii {
+            app.selected = Some(path.clone());
+            app.decide(true, 0);
+            app.decide(true, 0);
+        }
+        app.set_filter(Filter::New);
+        assert!(!app.visible().is_empty());
+        let (rows, _) = render(&mut app, vec![], 1.0);
+        let pos = rows["Oiii"];
+        render(&mut app, click(pos), 1.0);
+        assert!(app.filter == Filter::NotDiscarded);
+        assert_eq!(app.selected, Some(oiii[0].clone()));
     }
 
     #[test]

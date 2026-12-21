@@ -288,6 +288,23 @@ add the bundled createImageCache and rclone.
   delete dialog's "remaining after deletion" table still list them with 0.
   It is computed from current decisions on every repaint, so it changes in
   the same frame as an X/Up/Down decision.
+  - In the info panel the row of the selected frame's group (FilterName and
+    numeric Duration) is highlighted (`theme::ACTIVE_ROW`, via the grid's
+    row colors), in the same frame as the selection changes; nothing is
+    highlighted without a selection. The other copies of the table
+    (`statistics_grid` without `RowPicking`) are neither highlighted nor
+    clickable.
+  - A click anywhere on a filter row, also where there is no text (a
+    row-wide click area per row, `statistics_grid`), as in the main grid,
+    selects the first frame of that group in
+    grid order among the frames the table shows (pinned ones included),
+    decided or not, and scrolls the grid to it (`show_first_of_group`). If
+    the current filter shows no frame of the group, the filter of the group's
+    first not-discarded frame is applied first (`filter_showing`: Not
+    discarded or Discarded) and the frame is selected under it. Total and
+    Integration ignore clicks. A click on the already active row also goes
+    back to the group's first frame. The cell texts are not selectable, so a
+    click never leaves selected text.
 - "FRAME QUALITY", below the statistics and the target availability in the
   info panel, shows only the filter and exposure time of the
   selected frame (for example the L 300s frames while an L 300s frame is

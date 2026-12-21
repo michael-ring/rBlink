@@ -83,7 +83,9 @@ The window, top to bottom:
 - **Info panel** on the right, top to bottom: frame counts and the
   unsaved-decisions note, with the key hints beside them; **NOT DISCARDED**
   statistics per filter and exposure time with Total and Integration
-  (hh:mm; groups whose frames are all discarded are left out), with **Target
+  (hh:mm; groups whose frames are all discarded are left out; the row of
+  the selected frame is highlighted, and a click on a row shows the first
+  frame of that filter and exposure time in the table), with **Target
   availability** beside them: tonight's altitude of the target and the Moon
   at the site, with twilight shading, in site time estimated from the
   longitude; and **Frame quality**: three graphs for the selected frame's
