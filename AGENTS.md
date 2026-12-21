@@ -1167,8 +1167,8 @@ the new build after it has exited, with the same arguments as before.
 ### Releases
 
 The repository is `git@github.com:michael-ring/rBlink.git` (public); releases
-are published with the GitHub CLI (`gh`). The current version is 1.5.0
-(`Cargo.toml`, tag `v1.5.0`). A release is made like this:
+are published with the GitHub CLI (`gh`). The current version is 1.5.1
+(`Cargo.toml`, tag `v1.5.1`). A release is made like this:
 
 1. Set `version` in `Cargo.toml` and let a build update `Cargo.lock`
    (`build-all.sh` builds with `--locked`).

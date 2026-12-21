@@ -1,6 +1,6 @@
 [package]
 name = "rblink"
-version = "1.5.0"
+version = "1.5.1"
 edition = "2021"
 description = "Cross-platform astrophotography preview review"
 license = "0BSD"
