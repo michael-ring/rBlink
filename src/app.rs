@@ -1492,107 +1492,101 @@ impl App {
         };
         let mut confirmed = false;
         let mut cancelled = false;
-        egui::Modal::new(egui::Id::new("delete-dialog"))
-            .frame(theme::dark_dialog())
-            .backdrop_color(Color32::from_black_alpha(170))
-            .show(ctx, |ui| {
-                theme::dialog_widgets(ui);
-                ui.set_width(620.0);
-                ui.label(
-                    egui::RichText::new("Delete FITS originals permanently?")
-                        .strong()
-                        .size(16.0)
-                        .color(Color32::WHITE),
-                );
-                ui.add_space(4.0);
-                let bytes: u64 = plan.files.iter().map(|file| file.size).sum();
-                let folders: std::collections::BTreeSet<_> = plan
-                    .files
+        theme::modal("delete-dialog").show(ctx, |ui| {
+            theme::dialog_widgets(ui);
+            ui.set_width(620.0);
+            ui.label(
+                egui::RichText::new("Delete FITS originals permanently?")
+                    .strong()
+                    .size(16.0)
+                    .color(Color32::WHITE),
+            );
+            ui.add_space(4.0);
+            let bytes: u64 = plan.files.iter().map(|file| file.size).sum();
+            let folders: std::collections::BTreeSet<_> = plan
+                .files
+                .iter()
+                .filter_map(|file| file.original.parent())
+                .collect();
+            ui.label(format!(
+                "{} file(s), {:.1} MiB, in {}",
+                plan.files.len(),
+                bytes as f64 / 1_048_576.0,
+                folders
                     .iter()
-                    .filter_map(|file| file.original.parent())
-                    .collect();
-                ui.label(format!(
-                    "{} file(s), {:.1} MiB, in {}",
-                    plan.files.len(),
-                    bytes as f64 / 1_048_576.0,
-                    folders
-                        .iter()
-                        .map(|folder| folder.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-                ui.label(
-                    egui::RichText::new(
-                        "These files are deleted from disk and cannot be restored. Previews and \
+                    .map(|folder| folder.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            ui.label(
+                egui::RichText::new(
+                    "These files are deleted from disk and cannot be restored. Previews and \
                          decisions are kept.",
-                    )
-                    .color(theme::WARNING),
-                );
-                let kept = plan.files.iter().filter(|file| file.kept_by_others).count();
-                if kept > 0 {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{kept} of them were kept by another reviewer."
-                        ))
-                        .color(theme::WARNING),
-                    );
-                }
-                for problem in &plan.problems {
-                    ui.label(
-                        egui::RichText::new(format!("Skipped: {problem}"))
-                            .small()
-                            .color(theme::MUTED),
-                    );
-                }
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("delete-files")
-                    .max_height(180.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for file in &plan.files {
-                            let text =
-                                egui::RichText::new(file.original.display().to_string()).small();
-                            let text = if file.kept_by_others {
-                                text.color(theme::WARNING)
-                            } else {
-                                text
-                            };
-                            ui.label(text);
-                        }
-                    });
-                ui.separator();
-                // The FITS files that stay, grouped like the statistics page.
+                )
+                .color(theme::WARNING),
+            );
+            let kept = plan.files.iter().filter(|file| file.kept_by_others).count();
+            if kept > 0 {
                 ui.label(
-                    egui::RichText::new("REMAINING AFTER DELETION")
-                        .size(STATISTICS_FONT_SIZE)
-                        .strong()
-                        .color(theme::ACCENT),
+                    egui::RichText::new(format!("{kept} of them were kept by another reviewer."))
+                        .color(theme::WARNING),
                 );
-                let remaining = remaining_after_delete(&self.dataset.frames, &plan);
-                egui::ScrollArea::vertical()
-                    .id_salt("delete-remaining")
-                    .max_height(220.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        statistics_grid(ui, "delete-remaining-grid", &remaining, None);
-                    });
-                ui.add_space(6.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Cancel").clicked() {
-                        cancelled = true;
-                    }
-                    if ui
-                        .button(
-                            egui::RichText::new(format!("Delete {} files", plan.files.len()))
-                                .color(theme::WARNING),
-                        )
-                        .clicked()
-                    {
-                        confirmed = true;
+            }
+            for problem in &plan.problems {
+                ui.label(
+                    egui::RichText::new(format!("Skipped: {problem}"))
+                        .small()
+                        .color(theme::MUTED),
+                );
+            }
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt("delete-files")
+                .max_height(180.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for file in &plan.files {
+                        let text = egui::RichText::new(file.original.display().to_string()).small();
+                        let text = if file.kept_by_others {
+                            text.color(theme::WARNING)
+                        } else {
+                            text
+                        };
+                        ui.label(text);
                     }
                 });
+            ui.separator();
+            // The FITS files that stay, grouped like the statistics page.
+            ui.label(
+                egui::RichText::new("REMAINING AFTER DELETION")
+                    .size(STATISTICS_FONT_SIZE)
+                    .strong()
+                    .color(theme::ACCENT),
+            );
+            let remaining = remaining_after_delete(&self.dataset.frames, &plan);
+            egui::ScrollArea::vertical()
+                .id_salt("delete-remaining")
+                .max_height(220.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    statistics_grid(ui, "delete-remaining-grid", &remaining, None);
+                });
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Cancel").clicked() {
+                    cancelled = true;
+                }
+                if ui
+                    .button(
+                        egui::RichText::new(format!("Delete {} files", plan.files.len()))
+                            .color(theme::WARNING),
+                    )
+                    .clicked()
+                {
+                    confirmed = true;
+                }
             });
+        });
         if cancelled {
             self.delete_plan = None;
         } else if confirmed {
@@ -1662,7 +1656,7 @@ impl App {
         let Some(rows) = self.clone_dialog.clone() else {
             return;
         };
-        egui::Modal::new(egui::Id::new("clone-dialog")).show(ctx, |ui| {
+        theme::modal("clone-dialog").show(ctx, |ui| {
             theme::dialog_widgets(ui);
             ui.set_width(460.0);
             ui.label(
@@ -1730,9 +1724,7 @@ impl App {
         };
         let mut upgrade = false;
         let mut later = false;
-        egui::Modal::new(egui::Id::new("update-offer"))
-            .frame(theme::dark_dialog())
-            .show(ctx, |ui| {
+        theme::modal("update-offer").show(ctx, |ui| {
                 theme::dialog_widgets(ui);
                 ui.set_width(520.0);
                 ui.label(dialog_title(&format!("rBlink {} is available", offer.version)));
@@ -1837,133 +1829,124 @@ impl App {
         self.request_stats(selected_dir.as_deref());
         let stats = &self.stats;
         let memory = &self.remote_memory;
-        egui::Modal::new(egui::Id::new("remote-tree"))
-            .frame(theme::dark_dialog())
-            .backdrop_color(Color32::from_black_alpha(170))
-            .show(ctx, |ui| {
-                theme::dialog_widgets(ui);
-                ui.set_width(460.0);
-                // Dark list: headers and hovered rows stay dark so bold rows stand out.
-                let visuals = ui.visuals_mut();
-                visuals.widgets.hovered.weak_bg_fill = theme::STRIPE;
-                visuals.widgets.hovered.bg_fill = theme::STRIPE;
-                visuals.widgets.inactive.weak_bg_fill = theme::BACKGROUND;
-                visuals.widgets.active.weak_bg_fill = theme::STRIPE;
-                ui.label(dialog_title("Remote projects"));
-                ui.label(
-                    egui::RichText::new("Bold: previews without your decision")
-                        .small()
-                        .color(theme::MUTED),
-                );
-                ui.add_space(6.0);
-                // The tree keeps one height; the statistics get their own area.
-                let mut area = egui::ScrollArea::vertical()
-                    .id_salt("remote-tree-scroll")
-                    .min_scrolled_height(REMOTE_TREE_HEIGHT)
-                    .max_height(REMOTE_TREE_HEIGHT)
-                    .auto_shrink([false, false]);
-                if restore_offset {
-                    area = area.vertical_scroll_offset(memory.offset);
-                }
-                let output = area.show(ui, |ui| {
-                    for source in &tree.sources {
-                        let open = RemoteTree::is_open(source, memory);
-                        let header = egui::CollapsingHeader::new(
-                            egui::RichText::new(&source.name)
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .id_salt(("remote-source", &source.name))
-                        .open(Some(open))
-                        .show(ui, |ui| match &source.projects {
-                            Err(error) => {
-                                ui.label(
-                                    egui::RichText::new(format!("Clone failed: {error}"))
-                                        .color(theme::WARNING),
+        theme::modal("remote-tree").show(ctx, |ui| {
+            theme::dialog_widgets(ui);
+            ui.set_width(460.0);
+            // (The dark list fills come from `dialog_widgets`: headers and
+            // hovered rows stay dark so bold rows stand out.)
+            ui.label(dialog_title("Remote projects"));
+            ui.label(
+                egui::RichText::new("Bold: previews without your decision")
+                    .small()
+                    .color(theme::MUTED),
+            );
+            ui.add_space(6.0);
+            // The tree keeps one height; the statistics get their own area.
+            let mut area = egui::ScrollArea::vertical()
+                .id_salt("remote-tree-scroll")
+                .min_scrolled_height(REMOTE_TREE_HEIGHT)
+                .max_height(REMOTE_TREE_HEIGHT)
+                .auto_shrink([false, false]);
+            if restore_offset {
+                area = area.vertical_scroll_offset(memory.offset);
+            }
+            let output = area.show(ui, |ui| {
+                for source in &tree.sources {
+                    let open = RemoteTree::is_open(source, memory);
+                    let header = egui::CollapsingHeader::new(
+                        egui::RichText::new(&source.name)
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .id_salt(("remote-source", &source.name))
+                    .open(Some(open))
+                    .show(ui, |ui| match &source.projects {
+                        Err(error) => {
+                            ui.label(
+                                egui::RichText::new(format!("Clone failed: {error}"))
+                                    .color(theme::WARNING),
+                            );
+                        }
+                        Ok(projects) if projects.is_empty() => {
+                            ui.label(egui::RichText::new("No projects").color(theme::MUTED));
+                        }
+                        Ok(projects) => {
+                            for project in projects {
+                                let id = remote::Project {
+                                    source: source.name.clone(),
+                                    name: project.name.clone(),
+                                };
+                                // Once its statistics are loaded, the exact number of
+                                // undecided frames replaces the estimate.
+                                let exact = directory(&id)
+                                    .and_then(|dir| stats.get(&dir))
+                                    .and_then(|stats| stats.as_ref().ok())
+                                    .map(|stats| stats.new);
+                                let count = exact.or(project.unprocessed.as_ref().ok().copied());
+                                let (count, open) = match count {
+                                    Some(count) => (count.to_string(), count > 0),
+                                    None => ("?".to_string(), false),
+                                };
+                                let response = project_row(
+                                    ui,
+                                    &project.name,
+                                    &count,
+                                    open,
+                                    tree.selected.as_ref() == Some(&id),
                                 );
-                            }
-                            Ok(projects) if projects.is_empty() => {
-                                ui.label(egui::RichText::new("No projects").color(theme::MUTED));
-                            }
-                            Ok(projects) => {
-                                for project in projects {
-                                    let id = remote::Project {
-                                        source: source.name.clone(),
-                                        name: project.name.clone(),
-                                    };
-                                    // Once its statistics are loaded, the exact number of
-                                    // undecided frames replaces the estimate.
-                                    let exact = directory(&id)
-                                        .and_then(|dir| stats.get(&dir))
-                                        .and_then(|stats| stats.as_ref().ok())
-                                        .map(|stats| stats.new);
-                                    let count =
-                                        exact.or(project.unprocessed.as_ref().ok().copied());
-                                    let (count, open) = match count {
-                                        Some(count) => (count.to_string(), count > 0),
-                                        None => ("?".to_string(), false),
-                                    };
-                                    let response = project_row(
-                                        ui,
-                                        &project.name,
-                                        &count,
-                                        open,
-                                        tree.selected.as_ref() == Some(&id),
-                                    );
-                                    let response = match &project.unprocessed {
-                                        Err(error) => response.on_hover_text(error),
-                                        Ok(_) => response,
-                                    };
-                                    if scroll && tree.selected.as_ref() == Some(&id) {
-                                        response.scroll_to_me(None);
-                                    }
-                                    if response.clicked() {
-                                        tree.selected = Some(id.clone());
-                                    }
-                                    rows.push(id.clone());
-                                    if response.double_clicked() {
-                                        chosen = Some(id);
-                                    }
+                                let response = match &project.unprocessed {
+                                    Err(error) => response.on_hover_text(error),
+                                    Ok(_) => response,
+                                };
+                                if scroll && tree.selected.as_ref() == Some(&id) {
+                                    response.scroll_to_me(None);
+                                }
+                                if response.clicked() {
+                                    tree.selected = Some(id.clone());
+                                }
+                                rows.push(id.clone());
+                                if response.double_clicked() {
+                                    chosen = Some(id);
                                 }
                             }
-                        });
-                        // A failed clone stays open so its error remains visible.
-                        if header.header_response.clicked() && source.projects.is_ok() {
-                            toggled = Some(source.name.clone());
                         }
+                    });
+                    // A failed clone stays open so its error remains visible.
+                    if header.header_response.clicked() && source.projects.is_ok() {
+                        toggled = Some(source.name.clone());
                     }
-                });
-                offset = output.state.offset.y;
-                ui.separator();
-                // On a low window the statistics area gives up rows (they
-                // scroll), so OK and Cancel stay on screen.
-                let spacing = ui.spacing().item_spacing.y;
-                let below = 6.0 + ui.spacing().interact_size.y + 2.0 * spacing;
-                let limit = ui.ctx().content_rect().height()
-                    - 2.0
-                        * (REMOTE_DIALOG_SCREEN_GAP
-                            + f32::from(theme::dark_dialog().inner_margin.top))
-                    - (ui.cursor().top() - ui.min_rect().top())
-                    - below;
-                project_statistics(
-                    ui,
-                    tree.selected.as_ref(),
-                    selected_dir.as_ref().and_then(|dir| stats.get(dir)),
-                    limit,
-                );
-                ui.add_space(6.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
-                    if ui
-                        .add_enabled(tree.selected.is_some(), egui::Button::new("OK"))
-                        .clicked()
-                    {
-                        chosen = tree.selected.clone();
-                    }
-                });
+                }
             });
+            offset = output.state.offset.y;
+            ui.separator();
+            // On a low window the statistics area gives up rows (they
+            // scroll), so OK and Cancel stay on screen.
+            let spacing = ui.spacing().item_spacing.y;
+            let below = 6.0 + ui.spacing().interact_size.y + 2.0 * spacing;
+            let limit = ui.ctx().content_rect().height()
+                - 2.0
+                    * (REMOTE_DIALOG_SCREEN_GAP + f32::from(theme::dark_dialog().inner_margin.top))
+                - (ui.cursor().top() - ui.min_rect().top())
+                - below;
+            project_statistics(
+                ui,
+                tree.selected.as_ref(),
+                selected_dir.as_ref().and_then(|dir| stats.get(dir)),
+                limit,
+            );
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+                if ui
+                    .add_enabled(tree.selected.is_some(), egui::Button::new("OK"))
+                    .clicked()
+                {
+                    chosen = tree.selected.clone();
+                }
+            });
+        });
         tree.rows = rows;
         let memory = &mut self.remote_memory;
         if let Some(name) = toggled {
@@ -3083,7 +3066,7 @@ impl App {
         self.delete_dialog_ui(ctx);
         self.update_dialog_ui(ctx);
         if let Some(progress) = self.progress_dialog.clone() {
-            egui::Modal::new(egui::Id::new("progress-dialog")).show(ctx, |ui| {
+            theme::modal("progress-dialog").show(ctx, |ui| {
                 theme::dialog_widgets(ui);
                 ui.set_width(460.0);
                 ui.label(dialog_title(&progress.title));
@@ -3122,7 +3105,7 @@ impl App {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         if self.close_prompt {
-            egui::Window::new(dialog_title("Operation in progress")).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new(dialog_title("Operation in progress")).collapsible(false).resizable(false).frame(theme::dark_dialog()).show(ctx, |ui| {
                 theme::dialog_widgets(ui);
                 ui.label("Cancel the current operation before closing. Unsaved decisions will be retained.");
                 if ui.button("Cancel operation").clicked() { self.cancel.store(true,Ordering::Relaxed); self.close_prompt = false; }
@@ -6260,6 +6243,107 @@ mod tests {
         render(&mut app, vec![]);
         assert!(app.diagnostics.iter().any(|d| d.contains("is damaged")));
         assert!(app.update_progress.is_none());
+    }
+
+    #[test]
+    fn every_dialog_uses_the_button_colors_of_the_remote_projects_dialog() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0));
+        let clock = std::cell::Cell::new(0.0_f64);
+        // Each dialog on its own, with the label of a button it has.
+        type Dialog = (&'static str, fn(&mut App));
+        let dialogs: [Dialog; 6] = [
+            ("Cancel", |app| {
+                app.remote_tree = Some(RemoteTree::default());
+            }),
+            ("Cancel", |app| {
+                app.delete_plan = Some(DeletePlan {
+                    files: vec![DeleteFile {
+                        preview: PathBuf::from("a.jpg"),
+                        original: PathBuf::from("a.fits"),
+                        size: 1,
+                        kept_by_others: false,
+                    }],
+                    problems: vec![],
+                });
+            }),
+            ("Later", |app| {
+                app.update_offer = Some(UpdateOffer {
+                    version: "9.9.9".into(),
+                    notes: String::new(),
+                    path: PathBuf::from("x.dmg"),
+                });
+            }),
+            ("Cancel", |app| {
+                app.clone_dialog = Some(vec![CloneRow {
+                    name: "speedy".into(),
+                    target: None,
+                    state: CloneState::Listing,
+                }]);
+            }),
+            ("Cancel", |app| {
+                app.progress_dialog = Some(ProgressDialog::default());
+            }),
+            ("Keep working", |app| app.close_prompt = true),
+        ];
+        for (label, open) in dialogs {
+            let mut app = App::new(&ctx, test_options(None));
+            open(&mut app);
+            // A dialog fades in; let a few seconds pass so it is fully drawn.
+            let mut output = None;
+            for second in 1..=4 {
+                output = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(f64::from(second) * 2.0 + clock.get()),
+                        ..Default::default()
+                    },
+                    |ctx| app.show(ctx),
+                ));
+            }
+            clock.set(clock.get() + 10.0);
+            let output = output.unwrap();
+            fn flatten<'a>(shape: &'a egui::epaint::Shape, out: &mut Vec<&'a egui::epaint::Shape>) {
+                if let egui::epaint::Shape::Vec(shapes) = shape {
+                    shapes.iter().for_each(|shape| flatten(shape, out));
+                } else {
+                    out.push(shape);
+                }
+            }
+            let mut shapes = vec![];
+            output
+                .shapes
+                .iter()
+                .for_each(|clipped| flatten(&clipped.shape, &mut shapes));
+            let center = shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    egui::epaint::Shape::Text(text) if text.galley.job.text == label => {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no {label:?} button"));
+            // The smallest filled rectangle around the label is the button.
+            let button = shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    egui::epaint::Shape::Rect(rect)
+                        if rect.rect.contains(center) && rect.fill != Color32::TRANSPARENT =>
+                    {
+                        Some(rect)
+                    }
+                    _ => None,
+                })
+                .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+                .unwrap_or_else(|| panic!("no frame around {label:?}"));
+            assert_eq!(button.fill, theme::BACKGROUND, "{label:?} fill");
+            assert_eq!(
+                button.stroke.color,
+                Color32::from_rgb(112, 128, 148),
+                "{label:?} frame"
+            );
+        }
     }
 
     #[test]

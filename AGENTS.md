@@ -43,7 +43,7 @@ All code lives in `src/`. Put new code in the module that owns the responsibilit
 | `remote.rs` | rclone remote path joining, Remote Open's parallel clone (`clone_datasources`, `clone_args`, project listing with `lsjson`), `copy` argument construction, four-phase sync. |
 | `sky.rs` | Target-availability astronomy without egui: angle parsing (`parse_angle`), estimated site time zone (`estimated_utc_offset`), tonight's target/Sun/Moon altitudes (`tonight`, `Night`, `Place`), twilight classes (`Light`). |
 | `update.rs` | Release check without egui: GitHub latest-release query (`check`), version comparison (`parse_version`, `newer_release`), platform package (`asset_name`), SHA-256 check against `SHA256SUMS.txt` (`listed_sum`, `file_sum`, `Damaged`), installed-copy detection (`installed`), upgrade start (`start_upgrade`, `CAN_UPGRADE`). |
-| `theme.rs` | Dark theme, colors (`ACCENT`, `MUTED`, `WARNING`, `STRIPE`, `CANVAS`, `DISCARDED_CANVAS`, `DONE_TEXT`, `QUALITY_COLORS`, `DISCARDED_POINT`, `TABLE_SELECTION`), the `dark_panel()` and `dark_dialog()` frames, and `dialog_widgets()` (brighter button text and frames inside dialogs). |
+| `theme.rs` | Dark theme, colors (`ACCENT`, `MUTED`, `WARNING`, `STRIPE`, `CANVAS`, `DISCARDED_CANVAS`, `DONE_TEXT`, `QUALITY_COLORS`, `DISCARDED_POINT`, `TABLE_SELECTION`), the `dark_panel()` and `dark_dialog()` frames, `modal()` (the dark modal dialog) and `dialog_widgets()` (the button colors of all dialogs). |
 
 `build.rs` and `build-all.sh` support release builds (see Build and verification);
 on Windows targets `build.rs` embeds the icon and version information
@@ -102,9 +102,13 @@ add the bundled createImageCache and rclone.
 - Use egui layouts and widgets rather than Qt `.ui` files or a web frontend.
 - Dialog titles (modal dialogs and egui windows) are always white
   (`dialog_title`), independent of the theme's text colors. Every dialog
-  calls `theme::dialog_widgets` first, so its buttons have light text
-  (236,241,247) and a visible frame (112,128,148), white text and an accent
-  frame on hover; the toolbar keeps the normal theme.
+  calls `theme::dialog_widgets` first, so its buttons have the colors of
+  Remote Open's project tree (the reference): a dark fill (`BACKGROUND`,
+  `STRIPE` on hover and press), light text (236,241,247) and a visible
+  frame (112,128,148), white text and an accent frame on hover; the toolbar
+  keeps the normal theme. All modal dialogs are created with `theme::modal`
+  (dark frame, darkened backdrop) and the close prompt window uses the same
+  frame, so the buttons sit on the same dark background everywhere.
 - Use a cohesive dark desktop theme with blue accents, subtle panel borders,
   grouped wrapping toolbar actions, a dark preview canvas, and readable compact
   table rows. The image table and the info panel use `theme::dark_panel()`

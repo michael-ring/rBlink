@@ -50,10 +50,24 @@ pub fn dark_dialog() -> egui::Frame {
         .inner_margin(egui::Margin::same(14))
 }
 
-/// Brighter button frames and texts inside dialogs, which sit on the dark
-/// dialog background where the theme's default button colors are too dark.
+/// A modal dialog with the dark frame and the darkened backdrop of Remote
+/// Open's project tree, which every modal dialog uses.
+pub fn modal(id: &'static str) -> egui::Modal {
+    egui::Modal::new(egui::Id::new(id))
+        .frame(dark_dialog())
+        .backdrop_color(Color32::from_black_alpha(170))
+}
+
+/// The button colors of every dialog (Remote Open's project tree is the
+/// reference): a dark fill that lightens slightly on hover and press, light
+/// text, a visible grey-blue frame, and an accent frame on hover. The
+/// theme's default colors are too bright on the dark dialog background.
 pub fn dialog_widgets(ui: &mut egui::Ui) {
     let widgets = &mut ui.visuals_mut().widgets;
+    widgets.inactive.weak_bg_fill = BACKGROUND;
+    widgets.hovered.weak_bg_fill = STRIPE;
+    widgets.hovered.bg_fill = STRIPE;
+    widgets.active.weak_bg_fill = STRIPE;
     widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(236, 241, 247));
     widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(112, 128, 148));
     widgets.hovered.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
