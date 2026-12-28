@@ -18,7 +18,8 @@ for the desktop GUI on macOS, Linux, and Windows. The Cargo application is imple
   solver, image (pixel) statistics calculation, or screen-stretch
   implementation. The frame counts per filter and duration (the overview) are
   not image statistics and are in scope, and so is the low-precision
-  altitude calculation for the target-availability graph (`sky.rs`), and so
+  altitude calculation for the target-availability graph and the Alt and Az
+  columns (`sky.rs`), and so
   is star detection and star alignment of previews for blinking (`align.rs`,
   see Star alignment). Delegate preview generation and metadata completion to
   `createImageCache`.
@@ -34,7 +35,7 @@ All code lives in `src/`. Put new code in the module that owns the responsibilit
 |---|---|
 | `main.rs` | Parses the command line (`parse_args` into `app::Options`) and starts eframe (1280x900 window). `#![forbid(unsafe_code)]`. |
 | `app.rs` | `App` state, egui layout (toolbar, preview canvas, info panel with frame statistics, target availability and frame-quality graphs (`quality_graphs`, `quality_graph`, `QUALITY_PANELS`), table, filter row, status bar, dialogs: progress modal for open and sync, Remote Open's clone dialog and project tree with `project_row` and its statistics area `project_statistics`, delete confirmation `delete_dialog_ui` with `remaining_after_delete`; actions `PrepareDelete`/`Delete`), keyboard handling, filter handling (`set_filter`, `pinned`, `preset_filter`), background `Action`/`Event` plumbing (`ProgressDialog`), Remote Open session memory (`cloned`), star alignment state and drawing (`reference`, `alignments`, `default_reference`, `draw_preview`; decode-worker `ImageRequest`/`StarCache`), texture cache, zoom geometry (`image_rect`, `preview_viewport`), canvas color (`canvas_fill`), headless GUI tests. |
-| `model.rs` | `FIELDS` (35 metadata fields), `COLUMNS` (14 table columns), `Decision`, `Orientation`, `Frame` (with `original`, the linked FITS file), `Filter`, `status_key`, `overview`/`overview_by`/`OverviewRow`, `quality_graphs`/`QualityGraph`/`QUALITY_FIELDS`, `integration_seconds`, `hours_minutes`, value display rules. |
+| `model.rs` | `FIELDS` (35 metadata fields), `COLUMNS` (16 table columns, `STATUS_COLUMN`), computed `Frame::altaz`, `Decision`, `Orientation`, `Frame` (with `original`, the linked FITS file), `Filter`, `status_key`, `overview`/`overview_by`/`OverviewRow`, `quality_graphs`/`QualityGraph`/`QUALITY_FIELDS`, `integration_seconds`, `hours_minutes`, value display rules. |
 | `align.rs` | Star alignment without egui: star detection on a half-size grey preview (`detect_stars`, `Star`), triangle matching and rigid fit (`align`, `Transform`). |
 | `cache.rs` | Recursive JPEG/FITS discovery, single-target (`Target`: Alias + Object) loading, JPEG COM JSON metadata parsing and completeness check (`has_all_fields`), dataset loading from one or more directories with progress (`load_with_progress`), sorting, FITS preview completeness check (`incomplete_previews`), unprocessed-preview count for Remote Open (`unprocessed_previews`), FITS-original links for Delete (`link_originals`), bounded JPEG decoding with orientation. |
 | `status.rs` | Per-project `status-<user>.json` load/set/save, removal of `OBSOLETE_FIELDS` on save, other-reviewer aggregation, dirty tracking, external-change detection, decision count (`decision_count`). |
@@ -131,11 +132,26 @@ add the bundled createImageCache and rclone.
   present even when its value is missing or `null`; display an empty cell in
   that case, not zero. Preserve legitimate zero values. Support horizontal
   scrolling so all columns are accessible.
-- Append two reviewer-status columns after the metadata columns, in this order:
+- Two computed columns follow, **Alt** and **Az** (`Frame::altaz`): the
+  altitude above the horizon (negative below) and the azimuth (from north
+  through east, 0 to 360) of the frame's target in the middle of its
+  exposure, one decimal and no unit. They are calculated once when a preview
+  is read (`cache::load_with_progress`, on the worker thread, never in the UI
+  update) by `sky::altaz_of`: target `ObjectRA`/`ObjectDEC` (else
+  `SolvedRA`/`SolvedDEC`), `SiteLat`, `SiteLong`, `ExposureStart` (the site's
+  local clock time, converted with the offset estimated from the longitude,
+  so legal time zones and daylight saving time are ignored and the values
+  can be off by up to an hour of sky motion) plus half the `Duration`. The
+  same low-precision formulas as the availability graph (no precession, no
+  refraction). Any missing input leaves both cells empty. They are derived
+  values, not metadata fields: never stored in the 35 fields and never
+  written to a file.
+- Append two reviewer-status columns after the metadata columns (and Alt and
+  Az), in this order:
   `own-status`, `other-reviewer-status`. Read `own-status` from the current
   user's project status file and derive `other-reviewer-status` from the other
   reviewers' project status files using the aggregation rules below. These
-  values are not JPEG metadata. The table therefore has 14 columns in total.
+  values are not JPEG metadata. The table therefore has 16 columns in total.
 - Support keep/discard state per image. Keep/discard
   state is per user; only the current user's status file is written or synced upstream.
 - Preserve the main image-view interaction: clicking toggles fit-to-panel and
@@ -246,8 +262,8 @@ add the bundled createImageCache and rclone.
   selected row is highlighted, in a dark neutral grey
   (`theme::TABLE_SELECTION`) with white text, so the green ✔ and red ✖
   status symbols stay readable; there is no row-hover highlight.
-- Keep the specified order of the 12 metadata columns followed by the two
-  reviewer-status columns.
+- Keep the specified order of the 12 metadata columns, Alt and Az, and the
+  two reviewer-status columns.
 - Select whole rows. Maintain selection by a stable internal image identity,
   not a visible row number or formatted table text. Use deterministic initial
   ordering by FilterName, then numeric Duration (missing durations last),
@@ -1099,7 +1115,8 @@ metadata in JPEG comment (COM) segments:
 ### Implementation acceptance cases
 
 - Each supplied project opens with its own previews (5, 3 and 5) and
-  displays the specified 12 metadata columns in order, without rclone or
+  displays the specified 12 metadata columns in order (and Alt and Az),
+  without rclone or
   `createImageCache` installed. Opening the supplied root inspects all 13
   previews but loads only the first object (NGC 2467, 5 frames).
 - Own/other status, New versus Discarded, X toggling, and Up/Down behavior

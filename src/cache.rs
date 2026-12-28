@@ -7,6 +7,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 
 use crate::model::{self, Frame, Orientation, FIELDS};
+use crate::sky;
 use crate::status::{self, Statuses};
 
 #[derive(Clone, Default)]
@@ -264,6 +265,8 @@ pub fn load_with_progress(
                 Some(_) => {}
             }
             let key = model::status_key(&metadata);
+            // Altitude and azimuth at the exposure, for the Alt and Az columns.
+            let altaz = sky::altaz_of(&metadata);
             image::ImageReader::open(&path)?
                 .with_guessed_format()?
                 .into_dimensions()
@@ -282,6 +285,7 @@ pub fn load_with_progress(
                 others: Default::default(),
                 writable: false,
                 original: None,
+                altaz,
             }))
         })();
         match result {
@@ -666,6 +670,7 @@ mod tests {
             others: Default::default(),
             writable: true,
             original: None,
+            altaz: None,
         };
         let mut frames = vec![
             frame("night 1.jpg"),
@@ -736,5 +741,31 @@ mod tests {
         assert!(dataset.frames.is_empty());
         assert_eq!(dataset.diagnostics.len(), 2);
         assert!(dataset.diagnostics.iter().any(|d| d.contains("recreate")));
+    }
+    #[test]
+    fn altitude_and_azimuth_are_computed_when_the_previews_are_read() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/cdk14/NGC 2467");
+        let dataset = load(&root, None, &AtomicBool::new(false)).unwrap();
+        assert_eq!(dataset.frames.len(), 5);
+        assert!(dataset.frames.iter().all(|frame| frame.altaz.is_some()));
+        let frame = dataset
+            .frames
+            .iter()
+            .find(|frame| frame.text("ExposureStart") == "2026-11-30 02:51:18")
+            .unwrap();
+        // Chile, UTC-5 estimated from the longitude, middle of the 1200 s exposure;
+        // NGC 2467 is close to the zenith there, in the north.
+        assert_eq!(frame.column(12), "85.9");
+        assert_eq!(frame.column(13), "356.2");
+        // Not a stored metadata field: the 35 fields are unchanged.
+        assert!(!frame.metadata.contains_key("Alt") && !frame.metadata.contains_key("Az"));
+        // A preview without site coordinates leaves both cells empty.
+        let mut blind = frame.clone();
+        blind.metadata.remove("SiteLat");
+        blind.altaz = crate::sky::altaz_of(&blind.metadata);
+        assert_eq!(
+            (blind.column(12), blind.column(13)),
+            (String::new(), String::new())
+        );
     }
 }

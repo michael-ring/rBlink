@@ -42,7 +42,11 @@ pub const FIELDS: [&str; 35] = [
     "MoonAngle",
     "Mpsas",
 ];
-pub const COLUMNS: [&str; 14] = [
+/// Index of the first reviewer-status column; the columns before it are
+/// metadata (12 stored values and the computed Alt and Az).
+pub const STATUS_COLUMN: usize = 14;
+
+pub const COLUMNS: [&str; 16] = [
     "Object",
     "FilterName",
     "Duration",
@@ -55,6 +59,8 @@ pub const COLUMNS: [&str; 14] = [
     "SolvedRA",
     "SolvedDEC",
     "SolvedRotation",
+    "Alt",
+    "Az",
     "own-status",
     "other-reviewer-status",
 ];
@@ -123,6 +129,10 @@ pub struct Frame {
     /// The FITS original of this preview, known only when the target was opened
     /// from its FITS folder with Open... (see `cache::link_originals`).
     pub original: Option<PathBuf>,
+    /// Altitude and azimuth of the target at the middle of the exposure, in
+    /// degrees (`sky::altaz_of`), computed when the preview is read; not one of
+    /// the stored metadata fields and never written anywhere.
+    pub altaz: Option<(f64, f64)>,
 }
 
 impl Frame {
@@ -151,11 +161,25 @@ impl Frame {
 
     pub fn column(&self, index: usize) -> String {
         match index {
-            12 => self.own.display().into(),
-            13 => self.others.display().into(),
+            12 => self
+                .altaz
+                .map(|(altitude, _)| degrees(altitude))
+                .unwrap_or_default(),
+            // Rounded first, so 359.96 shows as 0.0 and not as 360.0.
+            13 => self
+                .altaz
+                .map(|(_, azimuth)| degrees((azimuth * 10.0).round() / 10.0 % 360.0))
+                .unwrap_or_default(),
+            STATUS_COLUMN => self.own.display().into(),
+            15 => self.others.display().into(),
             _ => self.text(COLUMNS[index]),
         }
     }
+}
+
+/// A degree value with one decimal, without a unit.
+fn degrees(value: f64) -> String {
+    format!("{value:.1}")
 }
 
 pub fn display_value(value: &Value) -> String {
@@ -421,6 +445,7 @@ mod tests {
             others: Decision::New,
             writable: true,
             original: None,
+            altaz: None,
         };
         assert_eq!(
             last_exposure_date(&[
@@ -451,6 +476,7 @@ mod tests {
             others: Decision::Discarded,
             writable: true,
             original: None,
+            altaz: None,
         };
         let mut frames = vec![
             stat("Ha", json!(600.0), Decision::Kept),
@@ -574,6 +600,7 @@ mod tests {
             others: Decision::New,
             writable: false,
             original: None,
+            altaz: None,
         };
         assert_eq!(frame(json!("East")).orientation(), Orientation::Rotated180);
         assert_eq!(
@@ -582,7 +609,8 @@ mod tests {
         );
         assert_eq!(frame(json!("West")).orientation(), Orientation::Normal);
         assert_eq!(frame(Value::Null).orientation(), Orientation::Normal);
-        assert_eq!(COLUMNS.len(), 14);
+        assert_eq!(COLUMNS.len(), 16);
+        assert_eq!(COLUMNS[STATUS_COLUMN], "own-status");
         assert_eq!(
             Decision::from_record(&json!({"status":""})),
             Decision::Discarded

@@ -95,8 +95,11 @@ The window, top to bottom:
   scaled to its own range, in colors chosen for red-green color blindness
   with the second line dashed (discarded frames are crosses, the selected frame
   is marked, a click selects a frame and switches the filter if needed).
-- **Table** with exactly 5 rows: 12 metadata columns plus your status and
-  the other reviewers' status. Own discards are red, discards by others
+- **Table** with exactly 5 rows: 12 metadata columns, **Alt** and **Az**
+  (altitude and azimuth of the target in the middle of the exposure,
+  calculated from the coordinates, the site and `ExposureStart`; the local
+  time zone is estimated from the longitude, so daylight saving time is not
+  considered), plus your status and the other reviewers' status. Own discards are red, discards by others
   light red.
 - **Filter row**: All, New, Discarded, Not discarded, Discarded by others.
 - **Status bar**: one line with the current activity or the newest

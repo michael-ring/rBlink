@@ -309,6 +309,7 @@ mod tests {
             others: Decision::New,
             writable: false,
             original: None,
+            altaz: None,
         }
     }
 

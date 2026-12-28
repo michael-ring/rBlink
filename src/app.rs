@@ -2398,7 +2398,7 @@ impl App {
                         };
                         let frame = &self.dataset.frames[frame_index];
                         row.set_selected(Some(&frame.path) == selected.as_ref());
-                        for column in 0..14 {
+                        for column in 0..model::COLUMNS.len() {
                             row.col(|ui| {
                                 if frame.own == Decision::Discarded {
                                     ui.painter().rect_filled(
@@ -2414,8 +2414,8 @@ impl App {
                                     );
                                 }
                                 let text = frame.column(column);
-                                let text = if column >= 12 {
-                                    let decision = if column == 12 {
+                                let text = if column >= model::STATUS_COLUMN {
+                                    let decision = if column == model::STATUS_COLUMN {
                                         frame.own
                                     } else {
                                         frame.others
@@ -2645,22 +2645,10 @@ impl App {
     /// Target and site position of the loaded target: from the first frame
     /// that has them, preferring `ObjectRA`/`ObjectDEC` over the solved ones.
     fn target_place(&self) -> Option<sky::Place> {
-        self.dataset.frames.iter().find_map(|frame| {
-            let angle = |keys: &[&str], hours| {
-                keys.iter().find_map(|key| {
-                    frame
-                        .metadata
-                        .get(*key)
-                        .and_then(|value| sky::parse_angle(value, hours))
-                })
-            };
-            Some(sky::Place {
-                ra: angle(&["ObjectRA", "SolvedRA"], true)?,
-                dec: angle(&["ObjectDEC", "SolvedDEC"], false)?,
-                latitude: angle(&["SiteLat"], false)?,
-                longitude: angle(&["SiteLong"], false)?,
-            })
-        })
+        self.dataset
+            .frames
+            .iter()
+            .find_map(|frame| sky::place_of(&frame.metadata))
     }
 
     /// Tonight's altitudes, computed once per target and night.
@@ -6243,6 +6231,62 @@ mod tests {
         render(&mut app, vec![]);
         assert!(app.diagnostics.iter().any(|d| d.contains("is damaged")));
         assert!(app.update_progress.is_none());
+    }
+
+    #[test]
+    fn the_table_shows_alt_and_az_before_the_status_columns() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/cdk14/NGC 2467");
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "jpg") {
+                std::fs::copy(&path, temp.path().join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, test_options(None));
+        app.user = Some("review-test".into());
+        app.dataset =
+            cache::load(temp.path(), Some("review-test"), &AtomicBool::new(false)).unwrap();
+        app.set_filter(Filter::All);
+        // Wide enough that no column is scrolled out of view.
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(2400.0, 1400.0));
+        let mut output = None;
+        for _ in 0..3 {
+            output = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            ));
+        }
+        let x_of = |wanted: &str| -> f32 {
+            output
+                .as_ref()
+                .unwrap()
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) if text.galley.job.text == wanted => {
+                        Some(text.pos.x)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {wanted:?}"))
+        };
+        let (rotation, alt, az, own) = (
+            x_of("SolvedRotation"),
+            x_of("Alt"),
+            x_of("Az"),
+            x_of("own-status"),
+        );
+        assert!(rotation < alt && alt < az && az < own);
+        // The values of the first frame in the table (the Halpha one).
+        let first = &app.dataset.frames[0];
+        assert!(!first.column(12).is_empty());
+        x_of(&first.column(12));
+        x_of(&first.column(13));
     }
 
     #[test]

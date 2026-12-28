@@ -1,10 +1,12 @@
 //! Altitudes of a target, the Sun and the Moon over one night at a site, for
-//! the "Target availability" graph. Low-precision formulas (Meeus, Astronomical
-//! Algorithms; Astronomical Almanac): about 0.01° for the Sun, 0.3° for the
-//! Moon, plenty for a graph. Target coordinates are used as given (no
-//! precession), site times are estimated from the longitude.
+//! the "Target availability" graph, and the altitude and azimuth of a frame's
+//! target at its exposure time (the Alt and Az columns). Low-precision formulas
+//! (Meeus, Astronomical Algorithms; Astronomical Almanac): about 0.01° for the
+//! Sun, 0.3° for the Moon, plenty for a graph. Target coordinates are used as
+//! given (no precession, no refraction), site times are estimated from the
+//! longitude.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// Seconds between two samples of a night.
 pub const STEP_SECONDS: i64 = 600;
@@ -107,6 +109,102 @@ pub fn tonight(place: Place, now: i64) -> Night {
             .push(geocentric - parallax * geocentric.to_radians().cos());
     }
     night
+}
+
+/// The target and the site of a frame: `ObjectRA`/`ObjectDEC` (else
+/// `SolvedRA`/`SolvedDEC`), `SiteLat` and `SiteLong`, as sexagesimal text or
+/// decimal values; `None` when one is missing or out of range.
+pub fn place_of(metadata: &Map<String, Value>) -> Option<Place> {
+    let angle = |keys: &[&str], hours| {
+        keys.iter().find_map(|key| {
+            metadata
+                .get(*key)
+                .and_then(|value| parse_angle(value, hours))
+        })
+    };
+    let place = Place {
+        ra: angle(&["ObjectRA", "SolvedRA"], true)?,
+        dec: angle(&["ObjectDEC", "SolvedDEC"], false)?,
+        latitude: angle(&["SiteLat"], false)?,
+        longitude: angle(&["SiteLong"], false)?,
+    };
+    ((-90.0..=90.0).contains(&place.dec) && (-90.0..=90.0).contains(&place.latitude))
+        .then_some(place)
+}
+
+/// Altitude and azimuth in degrees of the target of a frame in the middle of
+/// its exposure: altitude above the horizon (negative below), azimuth from
+/// north through east, 0 to 360. `ExposureStart` is the site's local clock
+/// time, so it is converted with the offset estimated from the longitude
+/// ([`estimated_utc_offset`]), which ignores legal time zones and daylight
+/// saving time. `None` when the target, the site or the time is missing.
+pub fn altaz_of(metadata: &Map<String, Value>) -> Option<(f64, f64)> {
+    let place = place_of(metadata)?;
+    let local = parse_local_time(metadata.get("ExposureStart")?.as_str()?)?;
+    let duration = metadata
+        .get("Duration")
+        .and_then(|value| {
+            value
+                .as_f64()
+                .or_else(|| value.as_str()?.trim().parse().ok())
+        })
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .unwrap_or(0.0);
+    let offset = f64::from(estimated_utc_offset(place.longitude)) * 3600.0;
+    Some(altaz(place, local as f64 - offset + duration / 2.0))
+}
+
+/// Altitude and azimuth in degrees (azimuth from north through east) of a
+/// target seen from a site at a Unix time (seconds, UTC).
+pub fn altaz(place: Place, unix: f64) -> (f64, f64) {
+    let jd = unix / 86400.0 + 2_440_587.5;
+    let hour_angle = local_sidereal_time(jd, place.longitude) - place.ra;
+    let altitude = altitude(hour_angle, place.dec, place.latitude);
+    let (ha, dec, lat) = (
+        hour_angle.to_radians(),
+        place.dec.to_radians(),
+        place.latitude.to_radians(),
+    );
+    // Measured from the south towards the west; +180° makes it north-east based.
+    let from_south = ha
+        .sin()
+        .atan2(ha.cos() * lat.sin() - dec.tan() * lat.cos())
+        .to_degrees();
+    (altitude, (from_south + 180.0).rem_euclid(360.0))
+}
+
+/// Seconds since 1970 of a local clock time written `YYYY-MM-DD hh:mm[:ss[.f]]`
+/// (also with a `T`), read as if it were UTC; `None` for anything else.
+pub fn parse_local_time(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let (date, time) = text.split_once([' ', 'T'])?;
+    let mut parts = date.split('-').map(|part| part.parse::<i64>().ok());
+    let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut parts = time.trim_end_matches('Z').split(':');
+    let hour: i64 = parts.next()?.parse().ok()?;
+    let minute: i64 = parts.next()?.parse().ok()?;
+    let second: i64 = match parts.next() {
+        None => 0,
+        Some(seconds) => seconds.split('.').next()?.parse().ok()?,
+    };
+    if parts.next().is_some()
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..61).contains(&second)
+    {
+        return None;
+    }
+    // Days since 1970-01-01 (Howard Hinnant's civil-from-days algorithm).
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some(days * 86400 + hour * 3600 + minute * 60 + second)
 }
 
 /// Parses an angle from the metadata: sexagesimal text such as `"05 34 18"`,
@@ -264,6 +362,108 @@ mod tests {
         ] {
             assert_eq!(parse_angle(&bad, false), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn local_clock_times_are_parsed() {
+        assert_eq!(parse_local_time("1970-01-01 00:00:00"), Some(0));
+        assert_eq!(parse_local_time("2026-11-30 02:51:18"), Some(1_796_007_078));
+        // Without seconds (older previews), with a T, with decimals.
+        assert_eq!(parse_local_time("2026-11-30 02:51"), Some(1_796_007_060));
+        assert_eq!(
+            parse_local_time("2026-11-30T02:51:18.9"),
+            Some(1_796_007_078)
+        );
+        // Leap day and a date before 1970.
+        assert_eq!(parse_local_time("2024-02-29 12:00:00"), Some(1_709_208_000));
+        assert_eq!(parse_local_time("1969-12-31 23:59:59"), Some(-1));
+        for bad in [
+            "",
+            "2026-11-30",
+            "30.11.2026 02:51",
+            "2026-13-01 00:00",
+            "2026-11-30 25:00",
+            "x y",
+        ] {
+            assert_eq!(parse_local_time(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn altitude_and_azimuth_match_geometry() {
+        let unix = 1_796_007_078.0;
+        let lst = local_sidereal_time(unix / 86400.0 + 2_440_587.5, -99.382);
+        let at = |hour_angle: f64, dec: f64, latitude: f64| {
+            altaz(
+                Place {
+                    ra: lst - hour_angle,
+                    dec,
+                    latitude,
+                    longitude: -99.382,
+                },
+                unix,
+            )
+        };
+        // On the meridian south of the zenith: altitude 90 - (latitude - dec), due south.
+        let (altitude, azimuth) = at(0.0, 9.928, 31.547);
+        close(altitude, 90.0 - (31.547 - 9.928), 1e-6);
+        close(azimuth, 180.0, 1e-6);
+        // North of the zenith it is due north.
+        let (altitude, azimuth) = at(0.0, 60.0, 31.547);
+        close(altitude, 90.0 - (60.0 - 31.547), 1e-6);
+        assert!(azimuth < 1e-6 || azimuth > 360.0 - 1e-6, "{azimuth}");
+        // On the celestial equator, six hours before and after the meridian: on
+        // the horizon in the east and in the west.
+        let (altitude, azimuth) = at(-90.0, 0.0, 45.0);
+        close(altitude, 0.0, 1e-6);
+        close(azimuth, 90.0, 1e-6);
+        let (altitude, azimuth) = at(90.0, 0.0, 45.0);
+        close(altitude, 0.0, 1e-6);
+        close(azimuth, 270.0, 1e-6);
+        // The celestial pole stands at the latitude, in the north.
+        let (altitude, azimuth) = at(37.0, 90.0, 52.0);
+        close(altitude, 52.0, 1e-6);
+        assert!(azimuth < 1e-3 || azimuth > 360.0 - 1e-3, "{azimuth}");
+    }
+
+    #[test]
+    fn frame_metadata_gives_the_horizon_position_in_the_middle_of_the_exposure() {
+        let metadata = |extra: Value| {
+            let mut map = json!({
+                "ObjectRA": "05 34 18", "ObjectDEC": "+09 55 42",
+                "SiteLat": "31 33 00", "SiteLong": "-99 22 56",
+                "ExposureStart": "2026-11-30 02:51:18", "Duration": 600
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            map.extend(extra.as_object().unwrap().clone());
+            map
+        };
+        let (altitude, azimuth) = altaz_of(&metadata(json!({}))).unwrap();
+        assert!((-90.0..=90.0).contains(&altitude) && (0.0..360.0).contains(&azimuth));
+        // 02:51:18 at UTC-7 is 09:51:18 UTC; the middle of 600 s is 09:56:18 UTC.
+        let place = place_of(&metadata(json!({}))).unwrap();
+        let expected = altaz(place, 1_796_007_078.0 + 7.0 * 3600.0 + 300.0);
+        close(altitude, expected.0, 1e-9);
+        close(azimuth, expected.1, 1e-9);
+        // Without a duration the start counts; solved coordinates work as well.
+        let no_duration = altaz_of(&metadata(json!({"Duration": null}))).unwrap();
+        assert!(no_duration != (altitude, azimuth));
+        let solved = metadata(json!({"ObjectRA": null, "ObjectDEC": null,
+            "SolvedRA": "05 34 18", "SolvedDEC": "09 55 42"}));
+        assert_eq!(altaz_of(&solved), Some((altitude, azimuth)));
+        // A missing target, site or time leaves the values empty.
+        for key in ["ObjectRA", "SiteLat", "SiteLong", "ExposureStart"] {
+            let mut map = metadata(json!({}));
+            map.remove(key);
+            assert_eq!(altaz_of(&map), None, "{key}");
+        }
+        assert_eq!(altaz_of(&metadata(json!({"SiteLat": "95 00 00"}))), None);
+        assert_eq!(
+            altaz_of(&metadata(json!({"ExposureStart": "yesterday"}))),
+            None
+        );
     }
 
     #[test]
